@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""roblox-vm: read-only preflight and dry-run planner for a Roblox Studio seat.
+
+This tool never writes files, opens network connections, elevates, or touches a
+hypervisor. `provision` only accepts --dry-run; apply is a later, separately
+approved milestone. Graphics, Studio, save/reopen and reconnect are never
+verified here: they are reported as UNVERIFIED and belong to the real-device
+acceptance run (docs/acceptance.md).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import sys
+from dataclasses import asdict, dataclass, field
+from typing import Optional
+
+PASS, WARN, FAIL, UNVERIFIED = "PASS", "WARN", "FAIL", "UNVERIFIED"
+
+HOST_RESERVE_MIB = 4096   # left for the Linux host and the viewer
+HOST_CPU_RESERVE = 2
+DISK_RESERVE_GIB = 10
+MEM_SLACK = 0.95          # MemTotal sits a few % under nominal (firmware/kernel reserve)
+
+
+@dataclass(frozen=True)
+class HostInventory:
+    arch: str
+    cpu_virt_flag: bool          # vmx or svm present in /proc/cpuinfo
+    kvm_accessible: bool         # /dev/kvm exists and is read/writable by this user
+    logical_cpus: int
+    mem_total_mib: int
+    disk_free_gib: float         # at the planned image directory
+    gpu_renderer: Optional[str] = None   # informational only; never a pass signal
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "HostInventory":
+        try:
+            return cls(
+                arch=str(d["arch"]),
+                cpu_virt_flag=bool(d["cpu_virt_flag"]),
+                kvm_accessible=bool(d["kvm_accessible"]),
+                logical_cpus=int(d["logical_cpus"]),
+                mem_total_mib=int(d["mem_total_mib"]),
+                disk_free_gib=float(d["disk_free_gib"]),
+                gpu_renderer=d.get("gpu_renderer"),
+            )
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError(f"invalid inventory: {e}") from None
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    kind: str                    # "kvm" or "remote"
+    guest_ram_mib: int = 0
+    host_ram_target_mib: int = 0
+    vcpus: int = 0
+    disk_gib: int = 0
+    experiment: bool = False
+
+
+PROFILES = {
+    # Existing licensed Windows PC reached through an approved private viewer.
+    "existing-windows": Profile("existing-windows", "remote"),
+    # Local KVM guest: 8 GB baseline, 16 GB host target, 4 vCPU, 80 GB sparse disk.
+    "local": Profile("local", "kvm", 8192, 16384, 4, 80),
+    # 4 GB guest is an experiment, never a promised configuration.
+    "local-4g": Profile("local-4g", "kvm", 4096, 8192, 4, 80, experiment=True),
+}
+
+
+@dataclass
+class Check:
+    name: str
+    status: str
+    detail: str
+
+
+@dataclass
+class Report:
+    profile: str
+    checks: list = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(c.status != FAIL for c in self.checks)
+
+
+def evaluate(inv: HostInventory, prof: Profile) -> Report:
+    r = Report(prof.name)
+    add = lambda n, s, d: r.checks.append(Check(n, s, d))
+
+    if prof.kind == "remote":
+        add("viewer", UNVERIFIED, "private viewer connection is tested on the real device")
+    else:
+        add("arch", PASS if inv.arch in ("x86_64", "amd64") else FAIL,
+            f"{inv.arch}; Windows 11 x64 guest needs an x86-64 host")
+        add("cpu-virtualization", PASS if inv.cpu_virt_flag else FAIL,
+            "vmx/svm present" if inv.cpu_virt_flag else "no vmx/svm flag (disabled in firmware or unsupported)")
+        add("kvm-device", PASS if inv.kvm_accessible else FAIL,
+            "/dev/kvm usable" if inv.kvm_accessible else "/dev/kvm missing or not accessible to this user")
+
+        need = prof.guest_ram_mib + HOST_RESERVE_MIB
+        if inv.mem_total_mib < need * MEM_SLACK:
+            s, d = FAIL, f"{inv.mem_total_mib} MiB < {need} MiB (guest {prof.guest_ram_mib} + host reserve)"
+        elif inv.mem_total_mib < prof.host_ram_target_mib * MEM_SLACK:
+            s, d = WARN, f"{inv.mem_total_mib} MiB below {prof.host_ram_target_mib} MiB host target"
+        else:
+            s, d = PASS, f"{inv.mem_total_mib} MiB for a {prof.guest_ram_mib} MiB guest"
+        add("memory", s, d)
+        if prof.experiment:
+            add("guest-size", WARN, f"{prof.guest_ram_mib} MiB guest is an experiment, not a promised configuration")
+
+        if inv.logical_cpus >= prof.vcpus + HOST_CPU_RESERVE:
+            add("vcpus", PASS, f"{inv.logical_cpus} logical CPUs for {prof.vcpus} vCPU")
+        else:
+            add("vcpus", WARN, f"{inv.logical_cpus} logical CPUs; {prof.vcpus} vCPU leaves under {HOST_CPU_RESERVE} for the host")
+
+        disk_need = prof.disk_gib + DISK_RESERVE_GIB
+        add("disk", PASS if inv.disk_free_gib >= disk_need else FAIL,
+            f"{inv.disk_free_gib:.0f} GiB free; sparse {prof.disk_gib} GiB image needs {disk_need} GiB capacity")
+
+    add("studio-3d", UNVERIFIED,
+        f"renderer reported: {inv.gpu_renderer or 'unknown'}; accelerated Studio in the session is tested on the real device")
+    add("save-reopen-reconnect", UNVERIFIED, "acceptance run only (docs/acceptance.md)")
+    return r
+
+
+# ---- read-only collection (doctor only; never called with --inventory) ----
+
+def collect(image_dir: str) -> HostInventory:
+    def read(path: str) -> str:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    cpuinfo = read("/proc/cpuinfo")
+    flags = set()
+    for line in cpuinfo.splitlines():
+        if line.startswith("flags"):
+            flags.update(line.split(":", 1)[1].split())
+    mem = 0
+    for line in read("/proc/meminfo").splitlines():
+        if line.startswith("MemTotal:"):
+            mem = int(line.split()[1]) // 1024
+    try:
+        st = os.statvfs(image_dir)
+        free = st.f_bavail * st.f_frsize / 2**30
+    except OSError:
+        free = 0.0
+    return HostInventory(
+        arch=platform.machine(),
+        cpu_virt_flag=bool(flags & {"vmx", "svm"}),
+        kvm_accessible=os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK),
+        logical_cpus=os.cpu_count() or 0,
+        mem_total_mib=mem,
+        disk_free_gib=free,
+        gpu_renderer=None,
+    )
+
+
+def plan_lines(prof: Profile, report: Report) -> list:
+    if prof.kind == "remote":
+        steps = ["confirm Studio baseline on the existing licensed Windows PC",
+                 "connect once from Linux through the approved private viewer",
+                 "create a desktop shortcut to that viewer (no stored credentials)"]
+    else:
+        steps = [f"define guest: Windows 11, UEFI + Secure Boot + vTPM, {prof.vcpus} vCPU, {prof.guest_ram_mib} MiB",
+                 f"create {prof.disk_gib} GiB sparse disk image",
+                 "NAT networking only (no bridge to the home LAN)",
+                 "disable host folder, drive, clipboard and device redirection",
+                 "create a desktop shortcut to the guest viewer (no stored credentials)"]
+    out = [f"DRY RUN — profile {prof.name}; nothing will be changed."]
+    out += [f"  would: {s}" for s in steps]
+    if not report.ok:
+        out.append("  blocked: preflight has FAIL rows; apply would refuse.")
+    return out
+
+
+def load_inventory(args) -> HostInventory:
+    if args.inventory:
+        with open(args.inventory, "r", encoding="utf-8") as f:
+            return HostInventory.from_dict(json.load(f))
+    return collect(args.image_dir)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="roblox-vm")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("doctor", "provision"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--profile", default="local")
+        sp.add_argument("--inventory", help="JSON host inventory (skips live collection)")
+        sp.add_argument("--image-dir", default=os.path.expanduser("~"))
+        sp.add_argument("--json", action="store_true")
+        if name == "provision":
+            sp.add_argument("--dry-run", action="store_true")
+    args = p.parse_args(argv)
+
+    prof = PROFILES.get(args.profile)
+    if prof is None:
+        print(f"error: unknown profile {args.profile!r}; choose from {', '.join(PROFILES)}", file=sys.stderr)
+        return 2
+    if args.cmd == "provision" and not args.dry_run:
+        print("error: apply is not implemented; use --dry-run", file=sys.stderr)
+        return 2
+    try:
+        inv = load_inventory(args)
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    report = evaluate(inv, prof)
+    if args.json:
+        print(json.dumps({"profile": prof.name, "ok": report.ok,
+                          "checks": [asdict(c) for c in report.checks]}, indent=2))
+    else:
+        for c in report.checks:
+            print(f"{c.status:<10} {c.name:<22} {c.detail}")
+        if args.cmd == "provision":
+            print()
+            print("\n".join(plan_lines(prof, report)))
+    return 0 if report.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
