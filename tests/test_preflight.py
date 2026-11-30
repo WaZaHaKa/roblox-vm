@@ -142,3 +142,26 @@ def test_live_collect_is_read_only(tmp_path):
     i = rvm.collect(str(tmp_path))
     assert isinstance(i, rvm.HostInventory) and i.mem_total_mib >= 0
     assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("kw", [dict(cpu_virt_flag="false"), dict(kvm_accessible=1)])
+def test_non_boolean_flags_exit_2(tmp_path, kw):
+    assert rvm.main(["doctor", "--inventory", write_inv(tmp_path, **kw)]) == 2
+
+
+@pytest.mark.parametrize("bad", ["100", -1, float("inf"), float("nan")])
+def test_invalid_disk_exit_2(tmp_path, bad):
+    p = tmp_path / "inv.json"
+    p.write_text(json.dumps({**GOOD, "disk_free_gib": bad}, allow_nan=True))
+    assert rvm.main(["doctor", "--inventory", str(p)]) == 2
+
+
+@pytest.mark.parametrize("profile,floor", [("local", 12288), ("local-4g", 8192)])
+def test_one_mib_below_hard_floor_exits_1(tmp_path, capsys, profile, floor):
+    below = write_inv(tmp_path, mem_total_mib=floor - 1)
+    assert rvm.main(["doctor", "--profile", profile, "--inventory", below]) == 1
+    capsys.readouterr()
+    r = rvm.evaluate(inv(mem_total_mib=floor - 1), rvm.PROFILES[profile])
+    assert status(r, "memory") == "FAIL"
+    r = rvm.evaluate(inv(mem_total_mib=floor), rvm.PROFILES[profile])
+    assert status(r, "memory") != "FAIL"

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import sys
@@ -38,16 +39,24 @@ class HostInventory:
     @classmethod
     def from_dict(cls, d: dict) -> "HostInventory":
         try:
+            for key in ("cpu_virt_flag", "kvm_accessible"):
+                if type(d[key]) is not bool:
+                    raise ValueError(f"{key} must be a JSON boolean")
+            if type(d["disk_free_gib"]) not in (int, float):
+                raise ValueError("disk_free_gib must be a finite non-negative JSON number")
+            disk_free = float(d["disk_free_gib"])
+            if not math.isfinite(disk_free) or disk_free < 0:
+                raise ValueError("disk_free_gib must be a finite non-negative JSON number")
             return cls(
                 arch=str(d["arch"]),
-                cpu_virt_flag=bool(d["cpu_virt_flag"]),
-                kvm_accessible=bool(d["kvm_accessible"]),
+                cpu_virt_flag=d["cpu_virt_flag"],
+                kvm_accessible=d["kvm_accessible"],
                 logical_cpus=int(d["logical_cpus"]),
                 mem_total_mib=int(d["mem_total_mib"]),
-                disk_free_gib=float(d["disk_free_gib"]),
+                disk_free_gib=disk_free,
                 gpu_renderer=d.get("gpu_renderer"),
             )
-        except (KeyError, TypeError, ValueError) as e:
+        except (KeyError, TypeError, ValueError, OverflowError) as e:
             raise ValueError(f"invalid inventory: {e}") from None
 
 
@@ -104,7 +113,7 @@ def evaluate(inv: HostInventory, prof: Profile) -> Report:
             "/dev/kvm usable" if inv.kvm_accessible else "/dev/kvm missing or not accessible to this user")
 
         need = prof.guest_ram_mib + HOST_RESERVE_MIB
-        if inv.mem_total_mib < need * MEM_SLACK:
+        if inv.mem_total_mib < need:
             s, d = FAIL, f"{inv.mem_total_mib} MiB < {need} MiB (guest {prof.guest_ram_mib} + host reserve)"
         elif inv.mem_total_mib < prof.host_ram_target_mib * MEM_SLACK:
             s, d = WARN, f"{inv.mem_total_mib} MiB below {prof.host_ram_target_mib} MiB host target"
