@@ -33,6 +33,14 @@ Defaults: profile `$XDG_CONFIG_HOME/roblox-seat/profile.json`, state
   credentials from a service and none may be stored. Use direct Studio or facilitator
   screen-share until P0 confirms a remote route.
 
+## Requirements and safety notes
+
+- `systemd-run --expand-environment=no` needs systemd 254 or newer.
+- `connection` must be exactly `qemu:///system` or `qemu:///session`.
+- The state dir must be owner-only (no group/other bits) and `viewer.json` your own
+  0600 regular file; otherwise the tool refuses to read it. The service wrapper only
+  executes a `virt-viewer` command of the exact shape `open` records.
+
 ## Not verified without real hardware
 
 Real `systemd-run`/`virt-viewer`/`virsh` behaviour, desktop-environment display

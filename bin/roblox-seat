@@ -23,6 +23,7 @@ import uuid
 
 PREFIX = "roblox-seat-viewer-"
 UNIT_RE = re.compile(r"roblox-seat-viewer-[0-9a-f]{32}\.service")
+CONNECTIONS = ("qemu:///system", "qemu:///session")
 UUID_RE = re.compile(r"[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}")
 SECRET_WORDS = ("pass", "token", "secret", "cookie")
 MARKER = "X-TCPMP-Managed=true"
@@ -58,8 +59,10 @@ def session_lock(state_dir, blocking=False):
     """Serialize launch/collection across processes."""
     directory = Path(state_dir).absolute()
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if directory.is_symlink() or directory.stat().st_uid != os.getuid():
-        raise RuntimeError("Session state directory is not privately owned.")
+    info = directory.lstat()
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        raise RuntimeError("Session state directory is not private (owner-only, no symlink).")
     fd = os.open(directory / "viewer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         if os.fstat(fd).st_uid != os.getuid():
@@ -71,6 +74,37 @@ def session_lock(state_dir, blocking=False):
         yield directory
     finally:
         os.close(fd)
+
+
+def read_private_json(path):
+    """Read a state file only if it is our own regular 0600 file (no symlink)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise RuntimeError("Cannot open session state safely: %s" % exc.strerror) from exc
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise RuntimeError("Session state must be your own regular file with mode 0600; retained.")
+        if info.st_size > 65536:
+            raise RuntimeError("Session state is unexpectedly large; retained.")
+        value = json.loads(stream.read().decode("utf-8"))
+    return value
+
+
+def check_record(record):
+    if not isinstance(record, dict):
+        raise RuntimeError("Session record is malformed; retained.")
+    for key in ("unit", "description", "boot_id", "invocation_id"):
+        if not isinstance(record.get(key), str):
+            raise RuntimeError("Session record is malformed (%s); retained." % key)
+    if not isinstance(record.get("uid"), int):
+        raise RuntimeError("Session record is malformed (uid); retained.")
+    argv = record.get("argv")
+    if argv is not None and (not isinstance(argv, list) or any(not isinstance(x, str) for x in argv)):
+        raise RuntimeError("Session record is malformed (argv); retained.")
+    return record
 
 
 def private_write(path, value):
@@ -140,13 +174,25 @@ def load_profile(path):
     if kind != "local":
         raise RuntimeError("Unknown profile type.")
     connection = profile.get("connection")
-    if not isinstance(connection, str) or not connection.startswith("qemu"):
-        raise RuntimeError("Profile connection must be a qemu URI such as qemu:///system.")
+    if connection not in CONNECTIONS:
+        raise RuntimeError("Profile connection must be exactly qemu:///system or qemu:///session.")
     domain = profile.get("domain")
     value = domain.get("uuid") if isinstance(domain, dict) else None
     if not isinstance(value, str) or not UUID_RE.fullmatch(value):
         raise RuntimeError("Profile domain.uuid must be a lowercase UUID.")
     return profile
+
+
+def valid_viewer_argv(argv):
+    """True only for the exact shape viewer_argv produces."""
+    if (not isinstance(argv, list) or len(argv) not in (7, 9)
+            or any(not isinstance(x, str) for x in argv)):
+        return False
+    tail = ["--attach", "--uuid", "--full-screen"]
+    kiosk = ["--kiosk", "--kiosk-quit=on-disconnect"] if len(argv) == 9 else []
+    return (os.path.isabs(argv[0]) and os.path.basename(argv[0]) == "virt-viewer"
+            and argv[1] == "--connect" and argv[2] in CONNECTIONS
+            and argv[3:6] == tail and argv[6:-1] == kiosk and bool(UUID_RE.fullmatch(argv[-1])))
 
 
 def viewer_argv(profile, kiosk, viewer=None):
@@ -208,7 +254,7 @@ def _inventory(state_dir, runner=run):
         raise RuntimeError("Refusing linked session state.")
     if not path.exists():
         return {"status": "none"}
-    record = json.loads(path.read_text())
+    record = check_record(read_private_json(path))
     if record.get("uid") != os.getuid():
         raise RuntimeError("Session owner differs; retained.")
     observed = inspect_unit(record["unit"], runner)
@@ -321,7 +367,7 @@ def record_and_exec(state_dir, unit, token, runner=run, executor=os.execv):
         path = directory / "viewer.json"
         if path.is_symlink():
             raise RuntimeError("Refusing linked session state.")
-        record = json.loads(path.read_text())
+        record = check_record(read_private_json(path))
         invocation = os.environ.get("INVOCATION_ID", "")
         boot = boot_id()
         if (record.get("uid") != os.getuid() or record.get("unit") != unit or
@@ -335,9 +381,8 @@ def record_and_exec(state_dir, unit, token, runner=run, executor=os.execv):
                 observed.get("MainPID") != str(os.getpid())):
             raise RuntimeError("Service invocation is not this process; viewer not started.")
         argv = record.get("argv")
-        if (not isinstance(argv, list) or not argv or any(not isinstance(x, str) for x in argv)
-                or not Path(argv[0]).is_absolute()):
-            raise RuntimeError("Invalid recorded executable; viewer not started.")
+        if not valid_viewer_argv(argv):
+            raise RuntimeError("Recorded command is not a viewer command; viewer not started.")
         private_write(path, candidate)
     executor(argv[0], argv)
 
@@ -345,6 +390,8 @@ def record_and_exec(state_dir, unit, token, runner=run, executor=os.execv):
 # ---- desktop shortcut -------------------------------------------------------
 
 def desktop_arg(value):
+    if re.search(r"[\x00-\x1f\x7f]", str(value)):
+        raise RuntimeError("Refusing a path with control characters in the shortcut.")
     # Desktop Entry Exec quoting, not shell quoting. A literal percent is a field-code escape.
     return '"' + (str(value).replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
                   .replace("$", "\\$").replace("%", "%%")) + '"'

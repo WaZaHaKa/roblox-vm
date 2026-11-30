@@ -208,6 +208,12 @@ def test_open_launches_owned_unit_and_records_invocation(tmp_path, monkeypatch):
     launch = next(c for c in fake.calls if c[0] == "systemd-run")
     unit = launch[launch.index("--unit") + 1]
     assert re.fullmatch(r"roblox-seat-viewer-[0-9a-f]{32}\.service", unit)
+    cut = launch.index("--")
+    assert launch[:cut] == [
+        "systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
+        "--unit", unit, "--description", "Roblox seat owned viewer " + unit,
+        "--service-type=exec", "--property=KillMode=control-group", "--property=SendSIGKILL=no",
+        "--property=TimeoutStopSec=15s", "--property=Restart=no", "--setenv=DISPLAY"]
     for part in ("--user", "--quiet", "--collect", "--service-type=exec",
                  "--property=KillMode=control-group", "--property=SendSIGKILL=no",
                  "--property=TimeoutStopSec=15s", "--property=Restart=no", "--description"):
@@ -313,8 +319,9 @@ def test_collect_finished_writes_private_receipt_and_removes_record(tmp_path):
 
 def test_collect_prunes_oldest_receipts_only_matching_regular_files(tmp_path):
     state = tmp_path / "state"
+    state.mkdir(mode=0o700)
     rdir = state / "receipts"
-    rdir.mkdir(parents=True, mode=0o700)
+    rdir.mkdir(mode=0o700)
     names = [PREFIX + format(i, "x").rjust(32, "0") + ".service.json" for i in range(6)]
     for i, n in enumerate(names):
         f = rdir / n
@@ -398,3 +405,159 @@ def test_main_error_exits_2(tmp_path, capsys):
 def test_main_audit_none(tmp_path, capsys):
     rc = seat.main(["audit", "--state-dir", str(tmp_path / "s")])
     assert rc == 0 and json.loads(capsys.readouterr().out)["status"] == "none"
+
+
+# ---- review fixes: private state, argv shape, record shape -------------------
+
+GOOD_ARGV = ["/usr/bin/virt-viewer", "--connect", "qemu:///system", "--attach", "--uuid",
+             "--full-screen", "--kiosk", "--kiosk-quit=on-disconnect", UUID]
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o755, 0o750])
+def test_session_lock_rejects_non_private_state_dir(tmp_path, mode):
+    state = tmp_path / "state"
+    state.mkdir()
+    state.chmod(mode)
+    with pytest.raises(RuntimeError, match="private"):
+        seat.collect(state, runner=lambda a: pytest.fail("must not run"))
+
+
+def test_session_lock_rejects_symlinked_state_dir(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(RuntimeError):
+        seat.inventory(link, runner=lambda a: pytest.fail("must not run"))
+
+
+def test_inventory_rejects_non_0600_record(tmp_path):
+    state, record = make_state(tmp_path)
+    (state / "viewer.json").chmod(0o644)
+    with pytest.raises(RuntimeError, match="0600"):
+        seat.inventory(state, runner=lambda a: pytest.fail("must not run"))
+
+
+def test_inventory_rejects_symlinked_record(tmp_path):
+    state, record = make_state(tmp_path)
+    real = tmp_path / "elsewhere.json"
+    (state / "viewer.json").rename(real)
+    (state / "viewer.json").symlink_to(real)
+    with pytest.raises(RuntimeError):
+        seat.inventory(state, runner=lambda a: pytest.fail("must not run"))
+
+
+def exec_state(tmp_path, argv=None, invocation=""):
+    state = tmp_path / "state"
+    unit = PREFIX + "a" * 32 + ".service"
+    record = {"schema_version": 1, "uid": os.getuid(), "unit": unit,
+              "description": "Roblox seat owned viewer " + unit, "boot_id": BOOT,
+              "invocation_id": invocation, "launch_token": "c" * 32, "argv": argv or GOOD_ARGV}
+    seat.private_write(state / "viewer.json", record)
+    return state, record
+
+
+def observed_for(record, pid):
+    return observed_text(record, MainPID=str(pid))
+
+
+def test_record_and_exec_rejects_non_0600_record(tmp_path, monkeypatch):
+    state, record = exec_state(tmp_path)
+    (state / "viewer.json").chmod(0o666)
+    monkeypatch.setenv("INVOCATION_ID", INVOCATION)
+    with pytest.raises(RuntimeError, match="0600"):
+        seat.record_and_exec(state, record["unit"], record["launch_token"],
+                             runner=lambda a: pytest.fail("no"), executor=lambda *a: pytest.fail("no exec"))
+
+
+def test_record_and_exec_rejects_non_private_state_dir(tmp_path, monkeypatch):
+    state, record = exec_state(tmp_path)
+    state.chmod(0o770)
+    monkeypatch.setenv("INVOCATION_ID", INVOCATION)
+    with pytest.raises(RuntimeError, match="private"):
+        seat.record_and_exec(state, record["unit"], record["launch_token"],
+                             runner=lambda a: pytest.fail("no"), executor=lambda *a: pytest.fail("no exec"))
+
+
+@pytest.mark.parametrize("argv", [
+    ["/bin/sh", "-c", "id"],
+    ["/usr/bin/evil", "--connect", "qemu:///system", "--attach", "--uuid", "--full-screen", UUID],
+    ["/usr/bin/virt-viewer", "--connect", "qemu+ssh://host/system", "--attach", "--uuid", "--full-screen", UUID],
+    ["/usr/bin/virt-viewer", "--connect", "qemu:///system", "--attach", "--uuid", "--full-screen", "--kiosk", UUID],
+    ["/usr/bin/virt-viewer", "--connect", "qemu:///system", "--attach", "--uuid", "--full-screen", "x", UUID],
+    ["/usr/bin/virt-viewer", "--connect", "qemu:///system", "--attach", "--uuid", "--full-screen", "not-uuid"],
+    GOOD_ARGV + ["extra"],
+    ["virt-viewer", "--connect", "qemu:///system", "--attach", "--uuid", "--full-screen", UUID],
+])
+def test_record_and_exec_rejects_foreign_argv(tmp_path, monkeypatch, argv):
+    state, record = exec_state(tmp_path, argv=argv)
+    monkeypatch.setenv("INVOCATION_ID", INVOCATION)
+    with pytest.raises(RuntimeError):
+        seat.record_and_exec(state, record["unit"], record["launch_token"],
+                             runner=lambda a: observed_for(record, os.getpid()),
+                             executor=lambda *a: pytest.fail("must not exec"))
+
+
+def test_record_and_exec_recovers_lost_startup_reply(tmp_path, monkeypatch):
+    monkeypatch.setattr(seat.shutil, "which", lambda n: "/usr/bin/virt-viewer" if n == "virt-viewer" else None)
+    p = write_profile(tmp_path, profile_dict())
+    state = tmp_path / "state"
+    def lost(args):
+        if args[0] == "virsh":
+            return "running\n"
+        assert args[0] == "systemd-run" and "--record-and-exec" in args
+        raise RuntimeError("startup reply lost")
+    with pytest.raises(RuntimeError, match="reply lost"):
+        seat.open_viewer(p, state, runner=lost)
+    record = json.loads((state / "viewer.json").read_text())
+    assert record["invocation_id"] == ""
+    executed = []
+    def execute(path, argv):
+        assert json.loads((state / "viewer.json").read_text())["invocation_id"] == INVOCATION
+        executed.append((path, argv))
+    monkeypatch.setenv("INVOCATION_ID", INVOCATION)
+    seat.record_and_exec(state, record["unit"], record["launch_token"],
+                         runner=lambda a: observed_for(record, os.getpid()), executor=execute)
+    assert executed == [(record["argv"][0], record["argv"])]
+
+
+def test_other_process_cannot_record_or_exec(tmp_path, monkeypatch):
+    state, record = exec_state(tmp_path)
+    monkeypatch.setenv("INVOCATION_ID", INVOCATION)
+    with pytest.raises(RuntimeError, match="not this process"):
+        seat.record_and_exec(state, record["unit"], record["launch_token"],
+                             runner=lambda a: observed_for(record, os.getpid() + 1),
+                             executor=lambda *a: pytest.fail("must not exec"))
+    assert json.loads((state / "viewer.json").read_text())["invocation_id"] == ""
+    with pytest.raises(RuntimeError, match="ownership differs"):
+        seat.record_and_exec(state, record["unit"], "wrong-token",
+                             runner=lambda a: pytest.fail("no"), executor=lambda *a: pytest.fail("no exec"))
+
+
+@pytest.mark.parametrize("bad", [[], "x", {"unit": 5}, {"unit": PREFIX + "a" * 32 + ".service", "uid": os.getuid(),
+                                                         "argv": "nope", "description": "d", "boot_id": "b",
+                                                         "invocation_id": ""}])
+def test_malformed_record_is_clean_error(tmp_path, bad, capsys):
+    state = tmp_path / "state"
+    seat.private_write(state / "viewer.json", bad)
+    rc = seat.main(["audit", "--state-dir", str(state)])
+    assert rc == 2 and "error" in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("ch", ["\n", "\r", "\t", "\x00"])
+def test_shortcut_rejects_control_characters(tmp_path, ch):
+    with pytest.raises(RuntimeError):
+        seat.desktop_arg("/tmp/a" + ch + "b")
+    with pytest.raises(RuntimeError):
+        seat.install_shortcut(tmp_path / "d", runner=lambda a: "", profile="/tmp/p" + ch + ".json")
+    assert not (tmp_path / "d").exists()
+
+
+@pytest.mark.parametrize("conn", ["qemu+ext:///system", "qemu+ssh://h/system", "qemu:///system?x=1", "qemu:///other"])
+def test_load_profile_restricts_connection(tmp_path, conn):
+    with pytest.raises(RuntimeError):
+        seat.load_profile(write_profile(tmp_path, profile_dict(connection=conn)))
+
+
+def test_load_profile_allows_session_connection(tmp_path):
+    assert seat.load_profile(write_profile(tmp_path, profile_dict(connection="qemu:///session")))
