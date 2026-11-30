@@ -2,7 +2,7 @@
 
 `roblox-vm doctor` checks prerequisites only. Every row below is **unverified** until the Academy operator runs it on the actual seat and records the result. Use synthetic or cleared fixtures only; record no learner data, account names or hardware IDs.
 
-Record for each run: date, profile (`existing-windows`, `local`, `local-4g`), viewer used, Studio version, and the renderer Studio reports (File > Studio Settings > Rendering, or the MicroProfiler header). A software renderer (e.g. Microsoft Basic Render Driver, llvmpipe, WARP) is a **fail** for row 2 even if Studio opens.
+Record for each run: date, profile (`existing-windows`, `local`, `local-4g`, or the seat tiers `low`, `medium`, `high`, `ultra`; `auto` picks one for the host), viewer used, Studio version, and the renderer Studio reports (File > Studio Settings > Rendering, or the MicroProfiler header). A software renderer (e.g. Microsoft Basic Render Driver, llvmpipe, WARP) is a **fail** for row 2 even if Studio opens.
 
 | # | Step (from the Linux endpoint) | Pass bar | Result |
 |---|---|---|---|

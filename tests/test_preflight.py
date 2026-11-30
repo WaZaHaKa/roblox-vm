@@ -175,3 +175,210 @@ def test_one_mib_below_hard_floor_exits_1(tmp_path, capsys, profile, floor):
 ])
 def test_invalid_numeric_or_arch_fields_exit_2(tmp_path, kw):
     assert rvm.main(["doctor", "--inventory", write_inv(tmp_path, **kw)]) == 2
+
+
+# ---- seat tiers, recommend, global table ----
+
+TIER_ROWS = {
+    "low": (6144, 4096, 12288, 2, True),
+    "medium": (8192, 4096, 16384, 4, False),
+    "high": (12288, 6144, 24576, 6, False),
+    "ultra": (16384, 6144, 32768, 8, False),
+}
+TIERS_LITERAL = """{
+  "schema": 1,
+  "tiers": [
+    {"name": "low", "guest_ram_gib": 6, "vcpus": 2, "host_reserve_gib": 4, "qemu_overhead_gib": 2, "floor_gib": 12, "recommended_gib": 12, "cpus_needed": 4, "disk_gib": 80, "experiment": true},
+    {"name": "medium", "guest_ram_gib": 8, "vcpus": 4, "host_reserve_gib": 4, "qemu_overhead_gib": 2, "floor_gib": 14, "recommended_gib": 16, "cpus_needed": 6, "disk_gib": 80, "experiment": false},
+    {"name": "high", "guest_ram_gib": 12, "vcpus": 6, "host_reserve_gib": 6, "qemu_overhead_gib": 2, "floor_gib": 20, "recommended_gib": 24, "cpus_needed": 8, "disk_gib": 80, "experiment": false},
+    {"name": "ultra", "guest_ram_gib": 16, "vcpus": 8, "host_reserve_gib": 6, "qemu_overhead_gib": 2, "floor_gib": 24, "recommended_gib": 32, "cpus_needed": 10, "disk_gib": 80, "experiment": false}
+  ]
+}"""
+
+
+@pytest.mark.parametrize("name,row", TIER_ROWS.items())
+def test_tier_values(name, row):
+    p = rvm.PROFILES[name]
+    guest, reserve, target, vcpus, exp = row
+    assert (p.kind, p.guest_ram_mib, p.host_reserve_mib, p.host_ram_target_mib, p.vcpus, p.disk_gib, p.experiment) \
+        == ("kvm", guest, reserve, target, vcpus, 80, exp)
+
+
+def test_local_profiles_keep_default_reserve():
+    assert rvm.PROFILES["local"].host_reserve_mib == rvm.PROFILES["local-4g"].host_reserve_mib == 4096
+
+
+@pytest.mark.parametrize("name,row", TIER_ROWS.items())
+def test_tier_floor_boundary(tmp_path, capsys, name, row):
+    floor = row[0] + row[1]
+    kw = dict(logical_cpus=16)
+    assert rvm.main(["doctor", "--profile", name, "--inventory", write_inv(tmp_path, mem_total_mib=floor - 1, **kw)]) == 1
+    capsys.readouterr()
+    assert status(rvm.evaluate(inv(mem_total_mib=floor - 1, **kw), rvm.PROFILES[name]), "memory") == "FAIL"
+    assert status(rvm.evaluate(inv(mem_total_mib=floor, **kw), rvm.PROFILES[name]), "memory") != "FAIL"
+
+
+@pytest.mark.parametrize("name,row", TIER_ROWS.items())
+def test_tier_target_boundary_warns(name, row):
+    target = row[2]
+    below = int(target * rvm.MEM_SLACK) - 1
+    at = -(-int(target * rvm.MEM_SLACK * 1000) // 1000)
+    assert status(rvm.evaluate(inv(mem_total_mib=below, logical_cpus=16), rvm.PROFILES[name]), "memory") == "WARN"
+    assert status(rvm.evaluate(inv(mem_total_mib=at, logical_cpus=16), rvm.PROFILES[name]), "memory") == "PASS"
+
+
+@pytest.mark.parametrize("name,row", TIER_ROWS.items())
+def test_tier_vcpu_warn(name, row):
+    v = row[3]
+    assert status(rvm.evaluate(inv(mem_total_mib=65536, logical_cpus=v + 1), rvm.PROFILES[name]), "vcpus") == "WARN"
+    assert status(rvm.evaluate(inv(mem_total_mib=65536, logical_cpus=v + 2), rvm.PROFILES[name]), "vcpus") == "PASS"
+
+
+@pytest.mark.parametrize("name", rvm.TIER_NAMES)
+def test_only_low_has_experiment_warn(name):
+    r = rvm.evaluate(inv(mem_total_mib=65536, logical_cpus=16), rvm.PROFILES[name])
+    assert any(c.name == "guest-size" for c in r.checks) == (name == "low")
+
+
+@pytest.mark.parametrize("kw", [
+    dict(), dict(mem_total_mib=12288), dict(mem_total_mib=8192), dict(mem_total_mib=16087),
+    dict(logical_cpus=5), dict(disk_free_gib=50.0), dict(cpu_virt_flag=False, kvm_accessible=False),
+    dict(arch="aarch64"), dict(gpu_renderer="llvmpipe"),
+])
+def test_medium_equals_local(kw):
+    a = rvm.evaluate(inv(**kw), rvm.PROFILES["local"])
+    b = rvm.evaluate(inv(**kw), rvm.PROFILES["medium"])
+    assert a.checks == b.checks and a.ok == b.ok
+
+
+def test_invalid_profile_lists_new_names(tmp_path, capsys):
+    assert rvm.main(["doctor", "--profile", "bogus", "--inventory", write_inv(tmp_path)]) == 2
+    err = capsys.readouterr().err
+    for n in ("auto", "low", "medium", "high", "ultra"):
+        assert n in err
+
+
+def test_json_includes_tier_only_for_tiers(tmp_path, capsys):
+    rvm.main(["doctor", "--json", "--profile", "high", "--inventory", write_inv(tmp_path, mem_total_mib=32768)])
+    assert json.loads(capsys.readouterr().out)["tier"] == "high"
+    rvm.main(["doctor", "--json", "--profile", "local", "--inventory", write_inv(tmp_path)])
+    assert "tier" not in json.loads(capsys.readouterr().out)
+
+
+def test_provision_dry_run_accepts_tier(tmp_path, capsys):
+    assert rvm.main(["provision", "--dry-run", "--profile", "ultra",
+                     "--inventory", write_inv(tmp_path, mem_total_mib=32768, logical_cpus=12)]) == 0
+    assert "profile ultra" in capsys.readouterr().out
+
+
+def test_tiers_json_is_exact(capsys):
+    assert rvm.main(["tiers", "--json"]) == 0
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    assert json.loads(out) == json.loads(TIERS_LITERAL)
+    # key order and indent=2 form
+    assert out == json.dumps(json.loads(TIERS_LITERAL), indent=2, sort_keys=False) + "\n"
+
+
+def test_tiers_table_matches_profiles():
+    for t in rvm.TIERS:
+        assert t["floor_gib"] == t["guest_ram_gib"] + t["host_reserve_gib"] + t["qemu_overhead_gib"]
+        assert t["cpus_needed"] == t["vcpus"] + 2
+
+
+# golden: total, avail, logical, physical, other, disk -> tier, fit, limited_by, busy, disk_short
+GOLDEN = [
+    (11.9, None, 4, None, 0, None, "low", "fits", "ram", False, False),
+    (11.0, None, 4, None, 0, None, None, "wont-fit", "ram", False, False),
+    (15.7, None, 8, 4, 0, None, "medium", "fits", "ram", False, False),
+    (31.3, None, 8, 4, 0, None, "medium", "fits", "cores", False, False),
+    (31.3, None, 16, 8, 0, None, "ultra", "fits", "none", False, False),
+    (24, None, 12, 6, 0, None, "high", "fits", "ram", False, False),
+    (24, None, 12, 6, 8, None, "medium", "fits", "ram", False, False),
+    (21.4, None, 12, None, 0, None, "medium", "fits", "ram", False, False),
+    (13, None, 4, None, 0, None, "low", "fits", "ram", False, False),
+    (13, None, 3, None, 0, None, None, "wont-fit", "cpu", False, False),
+    (32, 10, 16, 8, 0, None, "ultra", "fits", "none", True, False),
+    (16, None, 8, 4, 0, 50, "medium", "fits", "ram", False, True),
+]
+
+
+def _facts(total, avail, logical, physical, other, disk):
+    return dict(total_gib=total, available_gib=avail, logical_cpus=logical,
+                physical_cores=physical, other_vms_gib=other, disk_free_gib=disk)
+
+
+@pytest.mark.parametrize("case", GOLDEN, ids=[f"golden{i + 1}" for i in range(len(GOLDEN))])
+def test_golden_cases_function_and_cli(tmp_path, capsys, case):
+    *facts, tier, fit, limited, busy, short = case
+    res = rvm.recommend(_facts(*facts))
+    assert (res["tier"], res["fit"], res["limited_by"], res["busy"], res["disk_short"], res["source"]) \
+        == (tier, fit, limited, busy, short, "auto")
+    assert list(res) == ["tier", "fit", "source", "limited_by", "busy", "disk_short", "reasons"]
+    assert res["reasons"] and all(isinstance(x, str) for x in res["reasons"])
+    f = tmp_path / "facts.json"
+    f.write_text(json.dumps(_facts(*facts)))
+    code = rvm.main(["recommend", "--facts", str(f), "--json"])
+    assert code == (0 if tier else 1)
+    assert json.loads(capsys.readouterr().out) == res
+
+
+def test_other_vms_reason_wording():
+    held = rvm.recommend(_facts(24, None, 12, 6, 8, None))["reasons"][0]
+    assert held == "RAM 24.0 GiB (8.0 GiB held by other VMs) → 16.0 GiB usable"
+    assert any("not inspected" in r for r in rvm.recommend(_facts(24, None, 12, 6, 0, None))["reasons"])
+
+
+def test_manual_tier_source_user():
+    res = rvm.recommend(_facts(24, None, 12, 6, 0, None), "ultra")
+    assert res["tier"] == "ultra" and res["source"] == "user" and res["fit"] == "tight"
+    assert res["limited_by"] == "ram"
+
+
+def test_recommend_from_inventory_with_optional_fields(tmp_path, capsys):
+    p = write_inv(tmp_path, mem_total_mib=24576, logical_cpus=12, physical_cores=6, other_vms_mib=8192,
+                  mem_available_mib=20000)
+    assert rvm.main(["recommend", "--inventory", p, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["tier"] == "medium"
+
+
+def test_old_inventory_still_valid():
+    i = inv()
+    assert (i.physical_cores, i.mem_available_mib, i.other_vms_mib) == (None, None, 0)
+
+
+@pytest.mark.parametrize("kw", [
+    dict(physical_cores=True), dict(physical_cores="4"), dict(physical_cores=0), dict(physical_cores=2.5),
+    dict(mem_available_mib=True), dict(mem_available_mib=-1), dict(mem_available_mib="9"),
+    dict(other_vms_mib=True), dict(other_vms_mib=-1), dict(other_vms_mib=1.5), dict(other_vms_mib=None),
+])
+def test_invalid_optional_inventory_fields_exit_2(tmp_path, kw):
+    assert rvm.main(["doctor", "--inventory", write_inv(tmp_path, **kw)]) == 2
+    assert rvm.main(["recommend", "--inventory", write_inv(tmp_path, **kw)]) == 2
+
+
+@pytest.mark.parametrize("bad", [
+    dict(total_gib=True), dict(total_gib="8"), dict(logical_cpus=True), dict(logical_cpus=0),
+    dict(physical_cores=False), dict(other_vms_gib=-1), dict(available_gib="1"), dict(disk_free_gib=True),
+])
+def test_invalid_facts_exit_2(tmp_path, bad):
+    f = tmp_path / "facts.json"
+    f.write_text(json.dumps({**_facts(16, None, 8, 4, 0, None), **bad}))
+    assert rvm.main(["recommend", "--facts", str(f)]) == 2
+
+
+def test_doctor_auto_is_default_and_evaluates_chosen(tmp_path, capsys):
+    p = write_inv(tmp_path, mem_total_mib=32768, logical_cpus=16, physical_cores=8)
+    assert rvm.main(["doctor", "--json", "--inventory", p]) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d["tier"] == "ultra" and d["recommendation"]["tier"] == "ultra"
+
+
+def test_doctor_auto_nothing_fits_fails(tmp_path, capsys):
+    assert rvm.main(["doctor", "--inventory", write_inv(tmp_path, mem_total_mib=8192)]) == 1
+
+
+def test_live_recommend_reads_no_virsh(capsys):
+    assert rvm.main(["recommend", "--json"]) in (0, 1)
+    res = json.loads(capsys.readouterr().out)
+    assert any("not inspected" in r for r in res["reasons"])
