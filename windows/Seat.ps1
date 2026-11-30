@@ -236,6 +236,13 @@ function Move-StateFile {
             throw "Refusing to move outside the seat state directory or through a link: $candidate"
         }
     }
+    # Only a plain file is ever moved. A folder or link (checked without following it)
+    # fails closed so the caller stops instead of retaining something it cannot vouch for.
+    $sourceAttributes = Get-ItemAttributesNoFollow -Path $Path
+    if ($null -eq $sourceAttributes) { throw "Nothing to move: $Path" }
+    if (($sourceAttributes -band [IO.FileAttributes]::Directory) -or ($sourceAttributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to move a folder or link: $Path"
+    }
     if ($null -ne (Get-ItemAttributesNoFollow -Path $Destination)) { throw "Refusing to replace an existing file or link: $Destination" }
     Move-Item -LiteralPath ([IO.Path]::GetFullPath($Path)) -Destination ([IO.Path]::GetFullPath($Destination))
 }
@@ -974,10 +981,13 @@ function Invoke-SeatMain {
     }
 }
 
-if ($MyInvocation.InvocationName -ne '.') {
+function Invoke-SeatEntry {
+    # Runs one action and turns any failure into the learner-facing outcome: last-error.json,
+    # the "ask a grown-up" message for Open/PowerOff (JSON for Collect/Status), exit code 1.
+    param([string]$Action, [string]$ConfigPath, [switch]$DryRun, [string]$TestDecision = '', [ref]$ExitCode)
+    $ExitCode.Value = 0
     try {
         Invoke-SeatMain -Action $Action -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision
-        exit 0
     } catch {
         $failure = $_.Exception.Message
         Write-SeatLastError -Action $Action -Message $failure
@@ -987,6 +997,12 @@ if ($MyInvocation.InvocationName -ne '.') {
             ConvertTo-Json -InputObject ([ordered]@{ action = $Action; status = 'error'; message = $failure }) -Depth 8
         }
         [Console]::Error.WriteLine($failure)
-        exit 1
+        $ExitCode.Value = 1
     }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $seatExitCode = 0
+    Invoke-SeatEntry -Action $Action -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision -ExitCode ([ref]$seatExitCode)
+    exit $seatExitCode
 }

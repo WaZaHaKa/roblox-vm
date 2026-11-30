@@ -485,6 +485,58 @@ Describe 'Invoke-SeatOpen' {
         Should -Invoke Start-StudioProcess -Times 0 -Exactly
         Should -Invoke Show-SeatMessage -Times 1 -Exactly
     }
+
+    It 'refuses a junction at session.json: throws, asks for help, starts nothing' {
+        $paths = Get-SeatPaths
+        $target = New-TestDirectory (Join-Path $env:LOCALAPPDATA 'record-target')
+        if (-not (New-TestJunction -Path $paths.RecordPath -Target $target)) {
+            Set-ItResult -Skipped -Because 'this filesystem cannot create directory junctions'
+            return
+        }
+        { Invoke-SeatOpen } | Should -Throw
+        $code = 0
+        Invoke-SeatEntry -Action 'Open' -ExitCode ([ref]$code)
+        $code | Should -Be 1
+        Should -Invoke Show-SeatMessage -Times 1 -Exactly -ParameterFilter { $Text -ceq (Get-SeatMessage -Name 'NeedsHelp') }
+        Should -Invoke Start-StudioProcess -Times 0 -Exactly
+        Test-Path -LiteralPath $paths.ErrorPath | Should -BeTrue
+        $null -ne (Get-ItemAttributesNoFollow -Path $paths.RecordPath) | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $paths.RetainedDir).Count | Should -Be 0
+    }
+
+    It 'refuses a dangling link at session.json: throws, asks for help, starts nothing' {
+        $paths = Get-SeatPaths
+        $target = New-TestDirectory (Join-Path $env:LOCALAPPDATA 'record-target')
+        if (-not (New-TestJunction -Path $paths.RecordPath -Target $target)) {
+            Set-ItResult -Skipped -Because 'this filesystem cannot create directory junctions'
+            return
+        }
+        Move-Item -LiteralPath $target -Destination (Join-Path $env:LOCALAPPDATA 'record-moved')
+        { Invoke-SeatOpen } | Should -Throw
+        $code = 0
+        Invoke-SeatEntry -Action 'Open' -ExitCode ([ref]$code)
+        $code | Should -Be 1
+        Should -Invoke Show-SeatMessage -Times 1 -Exactly -ParameterFilter { $Text -ceq (Get-SeatMessage -Name 'NeedsHelp') }
+        Should -Invoke Start-StudioProcess -Times 0 -Exactly
+        Test-Path -LiteralPath $paths.ErrorPath | Should -BeTrue
+        $null -ne (Get-ItemAttributesNoFollow -Path $paths.RecordPath) | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $paths.RetainedDir).Count | Should -Be 0
+    }
+
+    It 'refuses a plain folder at session.json instead of retaining it silently' {
+        $paths = Get-SeatPaths
+        $null = New-TestDirectory $paths.RecordPath
+        Set-Content -LiteralPath (Join-Path $paths.RecordPath 'inside.txt') -Value 'keep'
+        { Invoke-SeatOpen } | Should -Throw
+        $code = 0
+        Invoke-SeatEntry -Action 'Open' -ExitCode ([ref]$code)
+        $code | Should -Be 1
+        Should -Invoke Show-SeatMessage -Times 1 -Exactly -ParameterFilter { $Text -ceq (Get-SeatMessage -Name 'NeedsHelp') }
+        Should -Invoke Start-StudioProcess -Times 0 -Exactly
+        Test-Path -LiteralPath $paths.ErrorPath | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $paths.RecordPath 'inside.txt') | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $paths.RetainedDir).Count | Should -Be 0
+    }
 }
 
 Describe 'Invoke-SeatPowerOff' {
@@ -659,6 +711,22 @@ Describe 'Invoke-SeatPowerOff -DryRun' {
         Set-Content -LiteralPath (Get-SeatPaths).RecordPath -Value 'not json {'
         (Invoke-SeatPowerOff -DryRun -TestDecision 'Yes').outcome | Should -Be 'unverifiable'
         Get-Content -LiteralPath (Get-SeatPaths).RecordPath | Should -Be 'not json {'
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+    }
+
+    It 'creates no state directory when none exists yet' {
+        $env:LOCALAPPDATA = New-TestDirectory (Join-Path $TestDrive ('fresh-' + [guid]::NewGuid().ToString('N')))
+        $project = New-TestDirectory (Join-Path $env:LOCALAPPDATA 'Projects')
+        Set-Content -LiteralPath (Join-Path $project 'Lesson.rbxl') -Value 'place'
+        $config = Join-Path $env:LOCALAPPDATA 'seat-config.json'
+        $json = [ordered]@{
+            schema_version = 1; place_path = (Join-Path $project 'Lesson.rbxl'); project_dir = $project
+            power_action = 'shutdown'; close_timeout_seconds = 5
+        } | ConvertTo-Json
+        Set-Content -LiteralPath $config -Value $json -Encoding UTF8
+        $result = Invoke-SeatPowerOff -ConfigPath $config -DryRun -TestDecision 'Yes'
+        $result.outcome | Should -Be 'dry-run'
+        Test-Path -LiteralPath (Get-SeatPaths).VendorDir | Should -BeFalse
         Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
     }
 
