@@ -380,7 +380,11 @@ def load_inventory(args) -> HostInventory:
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="roblox-vm")
+    p = argparse.ArgumentParser(
+        prog="roblox-vm",
+        description="Read-only preflight and dry-run planner. Without --profile, doctor picks "
+                    "the highest tier this host fits (auto). recommend exits 0 for any valid "
+                    "result; the fit field carries the verdict.")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tiers").add_argument("--json", action="store_true")
     rp = sub.add_parser("recommend")
@@ -432,7 +436,7 @@ def main(argv=None) -> int:
                   f"busy {result['busy']}  disk_short {result['disk_short']}")
             for line in result["reasons"]:
                 print(f"  - {line}")
-        return 0 if result["tier"] else 1
+        return 0   # any valid result; `fit` carries the verdict (exit 2 = usage/validation)
     if args.profile != AUTO and args.profile not in PROFILES:
         print(f"error: unknown profile {args.profile!r}; choose from {AUTO}, {', '.join(PROFILES)}", file=sys.stderr)
         return 2

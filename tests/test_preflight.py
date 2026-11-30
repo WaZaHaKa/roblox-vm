@@ -319,7 +319,7 @@ def test_golden_cases_function_and_cli(tmp_path, capsys, case):
     f = tmp_path / "facts.json"
     f.write_text(json.dumps(_facts(*facts)))
     code = rvm.main(["recommend", "--facts", str(f), "--json"])
-    assert code == (0 if tier else 1)
+    assert code == 0  # R27: any valid result exits 0
     assert json.loads(capsys.readouterr().out) == res
 
 
@@ -378,7 +378,7 @@ def test_doctor_auto_nothing_fits_fails(tmp_path, capsys):
     assert rvm.main(["doctor", "--inventory", write_inv(tmp_path, mem_total_mib=8192)]) == 1
 
 
-def test_live_recommend_reads_no_virsh(capsys):
+def test_live_recommend_spawns_nothing_and_notes_other_vms(capsys):
     assert rvm.main(["recommend", "--json"]) in (0, 1)
     res = json.loads(capsys.readouterr().out)
     assert any("not inspected" in r for r in res["reasons"])

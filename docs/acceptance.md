@@ -19,3 +19,5 @@ Record for each run: date, profile (`existing-windows`, `local`, `local-4g`, or 
 | 11 | After a Studio update, repeat 2, 5, 6 | Pass; rollback path tested without erasing row-5 save | |
 
 Any skipped row is reported as **unverified**, not pass. Go/no-go is E.L.L.A.'s call on this evidence.
+
+Without --profile, doctor picks the highest tier this host fits.
