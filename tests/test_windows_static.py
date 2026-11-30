@@ -522,9 +522,30 @@ def test_no_follow_helper_reads_attributes_of_the_item_itself():
     assert not re.search(r"(?i)\bTest-Path\b(?!Under)", installer) and "Get-ItemAttributesNoFollow" in installer
 
 
-def test_power_off_dry_run_never_reaches_the_power_command():
-    body = function_bodies(code_of(SEAT))["Invoke-SeatPowerOff"][2]
-    dry = body.index("if ($DryRun) { return 'dry-run' }")
-    assert body.index("Get-PowerCommand") < dry < body.index("Invoke-PowerCommand")
+def test_power_off_dry_run_is_side_effect_free():
+    bodies = function_bodies(code_of(SEAT))
+    body = bodies["Invoke-SeatPowerOff"][2]
+    dry = body.index("if ($DryRun) { return (Get-PowerOffDryRunPlan -Config $config) }")
+    # The dry run returns after the confirmation and before anything that changes state.
+    assert body.index("Show-SeatConfirm") < dry
+    for later in ("Initialize-SeatStateDir", "Enter-SeatLock", "Get-SeatInventory", "Request-StudioClose",
+                  "Invoke-SeatCollectCore", "Invoke-PowerCommand"):
+        assert dry < body.index(later), later
     assert "'-TestDecision is allowed only with -DryRun.'" in body
     assert body.index("'-TestDecision is allowed only with -DryRun.'") < body.index("Show-SeatConfirm")
+    plan = bodies["Get-PowerOffDryRunPlan"][2]
+    assert "Get-SeatInventory" in plan
+    assert re.search(r"unknown_reason\s+-cne\s+'reused'", plan), "dry run keeps the unverifiable abort"
+    for forbidden in ("Request-StudioClose", "Invoke-SeatCollectCore", "Invoke-PowerCommand", "Write-StateJson",
+                      "Remove-StateFile", "Move-StateFile", "Move-RecordToRetained", "Initialize-SeatStateDir",
+                      "Enter-SeatLock", "Show-SeatMessage", "Start-StudioProcess"):
+        assert forbidden not in plan, forbidden
+
+
+def test_assessment_reads_exit_state_before_identity():
+    body = function_bodies(code_of(SEAT))["Get-SessionAssessment"][2]
+    exited = body.index("$Process.HasExited")
+    assert body.count("$Process.HasExited") == 1
+    assert exited < body.index("$Process.ProcessName")
+    assert exited < body.index("$Process.StartTime")
+    assert re.search(r"if \(\$exitKnown -and \$exited\) \{ return \[PSCustomObject\]@\{ status = 'finished'; reason = 'exited' \} \}", body)

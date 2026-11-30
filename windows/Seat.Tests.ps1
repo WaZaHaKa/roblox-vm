@@ -219,6 +219,18 @@ Describe 'Test-OwnedSession' {
         (Get-SessionAssessment -Record $script:Record -Process $null).reason | Should -Be 'pid-gone'
     }
 
+    It 'reads the exit state first, so an exited handle is finished even when its identity is unreadable' {
+        $zombie = [PSCustomObject]@{ Id = 4242; HasExited = $true }
+        $zombie | Add-Member -MemberType ScriptProperty -Name ProcessName -Value { throw 'The process has exited.' }
+        $zombie | Add-Member -MemberType ScriptProperty -Name StartTime -Value { throw 'The process has exited.' }
+        $assessment = Get-SessionAssessment -Record $script:Record -Process $zombie
+        $assessment.status | Should -Be 'finished'
+        $assessment.reason | Should -Be 'exited'
+        $sealed = [PSCustomObject]@{ Id = 4242; ProcessName = 'notepad'; StartTime = $script:TestStart }
+        $sealed | Add-Member -MemberType ScriptProperty -Name HasExited -Value { throw 'Access is denied.' }
+        (Get-SessionAssessment -Record $script:Record -Process $sealed).reason | Should -Be 'reused'
+    }
+
     It 'treats a recorded PID above Int32 as unverifiable, never finished' {
         $record = [PSCustomObject]@{ pid = 3000000000; start_ticks = $script:TestStart.Ticks }
         Test-OwnedSession -Record $record -Process $null | Should -Be 'unknown'
@@ -596,6 +608,8 @@ Describe 'Invoke-SeatPowerOff -DryRun' {
         Mock Show-SeatMessage { }
         Mock Invoke-PowerCommand { $true }
         Mock Show-SeatConfirm { $true }
+        Mock Request-StudioClose { $true }
+        Mock Invoke-SeatCollectCore { throw 'a dry run must not collect' }
     }
 
     It 'rejects -TestDecision without -DryRun, and anything but Yes or No' {
@@ -606,23 +620,45 @@ Describe 'Invoke-SeatPowerOff -DryRun' {
     }
 
     It 'answers No without showing the dialog' {
-        Invoke-SeatPowerOff -DryRun -TestDecision 'No' | Should -Be 'cancelled'
+        (Invoke-SeatPowerOff -DryRun -TestDecision 'No').outcome | Should -Be 'cancelled'
         Should -Invoke Show-SeatConfirm -Times 0 -Exactly
     }
 
-    It 'runs every step except the power command' {
-        Invoke-SeatPowerOff -DryRun -TestDecision 'Yes' | Should -Be 'dry-run'
+    It 'reports what would happen with no session, changing nothing' {
+        $result = Invoke-SeatPowerOff -DryRun -TestDecision 'Yes'
+        $result.outcome | Should -Be 'dry-run'
+        $result.would_close_studio | Should -BeFalse
+        $result.would_collect | Should -BeFalse
+        $result.power_command | Should -BeExactly 'shutdown.exe /s /t 0'
         Should -Invoke Show-SeatConfirm -Times 0 -Exactly
         Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+        Test-Path -LiteralPath (Get-SeatPaths).LockPath | Should -BeFalse
     }
 
-    It 'still refuses over an open Studio' {
+    It 'leaves an owned Studio and its session.json untouched' {
         Write-TestRecord
         Mock Get-SeatProcess {
             [PSCustomObject]@{ Id = 4242; ProcessName = 'RobloxStudioBeta'; StartTime = [datetime]::new(2026, 11, 30, 10, 0, 0, [DateTimeKind]::Utc); HasExited = $false }
         }
-        Mock Request-StudioClose { $false }
-        Invoke-SeatPowerOff -DryRun -TestDecision 'Yes' | Should -Be 'still-open'
+        $paths = Get-SeatPaths
+        $before = [IO.File]::ReadAllText($paths.RecordPath)
+        $result = Invoke-SeatPowerOff -DryRun -TestDecision 'Yes'
+        $result.outcome | Should -Be 'dry-run'
+        $result.would_close_studio | Should -BeTrue
+        $result.would_collect | Should -BeTrue
+        Should -Invoke Request-StudioClose -Times 0 -Exactly
+        Should -Invoke Invoke-SeatCollectCore -Times 0 -Exactly
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+        Should -Invoke Show-SeatMessage -Times 0 -Exactly
+        [IO.File]::ReadAllText($paths.RecordPath) | Should -BeExactly $before
+        @(Get-ChildItem -LiteralPath $paths.ReceiptsDir -File).Count | Should -Be 0
+        Test-Path -LiteralPath $paths.LockPath | Should -BeFalse
+    }
+
+    It 'still stops on an unverifiable record, without touching it' {
+        Set-Content -LiteralPath (Get-SeatPaths).RecordPath -Value 'not json {'
+        (Invoke-SeatPowerOff -DryRun -TestDecision 'Yes').outcome | Should -Be 'unverifiable'
+        Get-Content -LiteralPath (Get-SeatPaths).RecordPath | Should -Be 'not json {'
         Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
     }
 
@@ -630,7 +666,7 @@ Describe 'Invoke-SeatPowerOff -DryRun' {
         Mock Show-SeatConfirm { $false } -ParameterFilter {
             $Text.StartsWith('TEST ONLY - this computer will stay on.') -and $Text.Contains('Turn off this computer? Save your Roblox work first')
         }
-        Invoke-SeatPowerOff -DryRun | Should -Be 'cancelled'
+        (Invoke-SeatPowerOff -DryRun).outcome | Should -Be 'cancelled'
         Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
     }
 }
