@@ -288,7 +288,7 @@ def test_tiers_table_matches_profiles():
 
 # golden: total, avail, logical, physical, other, disk -> tier, fit, limited_by, busy, disk_short
 GOLDEN = [
-    (11.9, None, 4, None, 0, None, "low", "fits", "ram", False, False),
+    (11.9, None, 4, None, 0, None, None, "wont-fit", "ram", False, False),
     (11.0, None, 4, None, 0, None, None, "wont-fit", "ram", False, False),
     (15.7, None, 8, 4, 0, None, "medium", "fits", "ram", False, False),
     (31.3, None, 8, 4, 0, None, "medium", "fits", "cores", False, False),
@@ -321,6 +321,19 @@ def test_golden_cases_function_and_cli(tmp_path, capsys, case):
     code = rvm.main(["recommend", "--facts", str(f), "--json"])
     assert code == 0  # R27: any valid result exits 0
     assert json.loads(capsys.readouterr().out) == res
+
+
+def test_low_fits_boundary_is_its_floor():
+    # low: floor 12 == recommended 12, so the 0.95 slack must not let it fit below the floor.
+    at = rvm.recommend(_facts(12.0, None, 4, None, 0, None))
+    assert (at["tier"], at["fit"], at["limited_by"]) == ("low", "fits", "ram")
+    below = rvm.recommend(_facts(11.99, None, 4, None, 0, None))
+    assert (below["tier"], below["fit"], below["limited_by"]) == (None, "wont-fit", "ram")
+
+
+def test_manual_low_below_floor_is_wont_fit():
+    res = rvm.recommend(_facts(11.9, None, 4, None, 0, None), "low")
+    assert (res["tier"], res["fit"], res["source"], res["limited_by"]) == ("low", "wont-fit", "user", "ram")
 
 
 def test_other_vms_reason_wording():

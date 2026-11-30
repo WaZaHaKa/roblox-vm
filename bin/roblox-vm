@@ -129,7 +129,7 @@ def tiers_json() -> str:
 # ---- intelligent recommendation (pure, deterministic) ----
 
 def _first_failure(t: dict, effective: float, logical: int, physical) -> Optional[str]:
-    if effective < t["recommended_gib"] * MEM_SLACK:
+    if effective < max(t["floor_gib"], t["recommended_gib"] * MEM_SLACK):
         return "ram"
     if logical < t["vcpus"] + HOST_CPU_RESERVE:
         return "cpu"
