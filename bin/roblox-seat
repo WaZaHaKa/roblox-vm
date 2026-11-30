@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""roblox-seat: own exactly one kiosk viewer session on a Linux host.
+
+The viewer (virt-viewer) runs as a transient `systemd-run --user` unit that this
+tool names and records itself. There is no process-name matching, no forced
+termination and no VM power control. A stop asks the owned unit gracefully.
+`collect` audits by default and only archives sessions it can prove finished.
+Stdlib only; no credentials are read, stored or passed anywhere.
+"""
+from contextlib import contextmanager
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+
+PREFIX = "roblox-seat-viewer-"
+UNIT_RE = re.compile(r"roblox-seat-viewer-[0-9a-f]{32}\.service")
+UUID_RE = re.compile(r"[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}")
+SECRET_WORDS = ("pass", "token", "secret", "cookie")
+MARKER = "X-TCPMP-Managed=true"
+WINDOWS_MESSAGE = "Use direct Studio or facilitator screen-share until P0 confirms a remote route."
+ENV_PASSTHROUGH = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS")
+
+
+def run(args):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=35)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout).strip()[:1000])
+    return result.stdout
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def default_profile_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "roblox-seat" / "profile.json"
+
+
+def default_state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "roblox-seat"
+
+
+# ---- private state ----------------------------------------------------------
+
+@contextmanager
+def session_lock(state_dir, blocking=False):
+    """Serialize launch/collection across processes."""
+    directory = Path(state_dir).absolute()
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_uid != os.getuid():
+        raise RuntimeError("Session state directory is not privately owned.")
+    fd = os.open(directory / "viewer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            raise RuntimeError("Session lock owner differs; retained.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError as exc:
+            raise RuntimeError("Another viewer operation is in progress; try again shortly.") from exc
+        yield directory
+    finally:
+        os.close(fd)
+
+
+def private_write(path, value):
+    """Atomic 0600 JSON write; refuses a symlink destination."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if path.is_symlink():
+        raise RuntimeError("Refusing a symlink in session state.")
+    fd, name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".new", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.chmod(0o600)
+        temporary.replace(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+# ---- profile ----------------------------------------------------------------
+
+def _scan_keys(node, where="profile"):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if any(word in str(key).lower() for word in SECRET_WORDS):
+                raise RuntimeError("Profile key %r looks like a credential; none may be stored." % key)
+            _scan_keys(value, where)
+    elif isinstance(node, list):
+        for item in node:
+            _scan_keys(item, where)
+
+
+def load_profile(path):
+    path = Path(path).expanduser()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise RuntimeError("Cannot open profile %s: %s" % (path, exc.strerror)) from exc
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Profile is not a regular file.")
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise RuntimeError("Profile must be owned by you with mode 0600.")
+        if info.st_size > 65536:
+            raise RuntimeError("Profile is unexpectedly large.")
+        try:
+            profile = json.loads(stream.read().decode("utf-8"))
+        except ValueError as exc:
+            raise RuntimeError("Profile is not valid JSON.") from exc
+    if not isinstance(profile, dict):
+        raise RuntimeError("Profile must be a JSON object.")
+    _scan_keys(profile)
+    if profile.get("viewer") != "virt-viewer":
+        raise RuntimeError('Only viewer "virt-viewer" is supported.')
+    kind = profile.get("profile", "local")
+    if kind == "existing-windows":
+        return profile
+    if kind != "local":
+        raise RuntimeError("Unknown profile type.")
+    connection = profile.get("connection")
+    if not isinstance(connection, str) or not connection.startswith("qemu"):
+        raise RuntimeError("Profile connection must be a qemu URI such as qemu:///system.")
+    domain = profile.get("domain")
+    value = domain.get("uuid") if isinstance(domain, dict) else None
+    if not isinstance(value, str) or not UUID_RE.fullmatch(value):
+        raise RuntimeError("Profile domain.uuid must be a lowercase UUID.")
+    return profile
+
+
+def viewer_argv(profile, kiosk, viewer=None):
+    viewer = viewer or shutil.which("virt-viewer") or "virt-viewer"
+    argv = [viewer, "--connect", profile["connection"], "--attach", "--uuid", "--full-screen"]
+    if kiosk:
+        argv += ["--kiosk", "--kiosk-quit=on-disconnect"]
+    return argv + [profile["domain"]["uuid"]]
+
+
+# ---- ownership --------------------------------------------------------------
+
+def cgroup_population(group):
+    if not group:
+        return "0"
+    if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        return "unknown"
+    path = Path(group)
+    if not path.is_absolute() or ".." in path.parts:
+        return "unknown"
+    try:
+        events = (Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.events").read_text()
+        return dict(line.split() for line in events.splitlines()).get("populated", "unknown")
+    except FileNotFoundError:
+        return "0"
+    except (OSError, ValueError):
+        return "unknown"
+
+
+def inspect_unit(unit, runner=run):
+    if not UNIT_RE.fullmatch(unit):
+        raise RuntimeError("Unrecognized session unit; retained.")
+    output = runner(["systemctl", "--user", "show", unit, "--property",
+                     "LoadState,ActiveState,SubState,Description,Transient,InvocationID,MainPID,ControlGroup"])
+    observed = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    observed["ControlGroupPopulated"] = cgroup_population(observed.get("ControlGroup", ""))
+    return observed
+
+
+def assess_session(record, observed, boot):
+    if record.get("boot_id") != boot or observed.get("LoadState") == "not-found":
+        return "finished"
+    if (observed.get("Transient") != "yes" or
+            observed.get("Description") != record.get("description") or
+            not record.get("invocation_id") or observed.get("InvocationID") != record["invocation_id"]):
+        return "unknown"
+    if observed.get("ActiveState") in ("inactive", "failed") and observed.get("MainPID", "0") == "0":
+        if observed.get("ControlGroupPopulated") == "0":
+            return "finished"
+        return "unknown"  # A stopped main PID does not prove its children ended.
+    if observed.get("ActiveState") not in ("active", "activating", "deactivating"):
+        return "unknown"
+    return "owned"
+
+
+def _inventory(state_dir, runner=run):
+    path = Path(state_dir) / "viewer.json"
+    if path.is_symlink():
+        raise RuntimeError("Refusing linked session state.")
+    if not path.exists():
+        return {"status": "none"}
+    record = json.loads(path.read_text())
+    if record.get("uid") != os.getuid():
+        raise RuntimeError("Session owner differs; retained.")
+    observed = inspect_unit(record["unit"], runner)
+    return {"status": assess_session(record, observed, boot_id()), "record": record, "observed": observed}
+
+
+def inventory(state_dir, runner=run):
+    with session_lock(state_dir) as directory:
+        return _inventory(directory, runner)
+
+
+def _prune(state_dir, keep):
+    directory = Path(state_dir) / "receipts"
+    if keep < 0 or not directory.is_dir() or directory.is_symlink():
+        return []
+    found = []
+    for entry in os.scandir(directory):
+        if not UNIT_RE.fullmatch(entry.name[:-5]) or not entry.name.endswith(".json"):
+            continue
+        info = entry.stat(follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode):
+            found.append((info.st_mtime_ns, entry.name))
+    found.sort()
+    removed = [name for _, name in found[:max(0, len(found) - keep)]]
+    for name in removed:
+        os.unlink(directory / name)
+    return removed
+
+
+def _collect(state_dir, stop, runner, keep):
+    result = _inventory(state_dir, runner)
+    if result["status"] == "owned" and stop:
+        # Re-read identity immediately before asking. SendSIGKILL=no was set at creation.
+        again = _inventory(state_dir, runner)
+        if again["status"] != "owned" or again["record"] != result["record"]:
+            raise RuntimeError("Viewer identity changed; retained.")
+        runner(["systemctl", "--user", "stop", result["record"]["unit"]])
+        result = _inventory(state_dir, runner)
+    if result["status"] == "finished":
+        record = result["record"]
+        archive = Path(state_dir) / "receipts" / (record["unit"] + ".json")
+        private_write(archive, {**result, "stop_requested": stop,
+                               "decision": "Owned viewer ended; state archived. VM unchanged; no forced termination."})
+        (Path(state_dir) / "viewer.json").unlink()
+        result = {"status": "collected", "receipt": str(archive)}
+    pruned = _prune(state_dir, keep)
+    if pruned:
+        result["pruned"] = pruned
+    return result
+
+
+def collect(state_dir, stop=False, runner=run, keep=50):
+    """Audit by default. stop=True asks the owned unit to stop gracefully."""
+    with session_lock(state_dir) as directory:
+        return _collect(directory, stop, runner, keep)
+
+
+# ---- launch -----------------------------------------------------------------
+
+def open_viewer(profile_path, state_dir, kiosk=False, runner=run):
+    with session_lock(state_dir) as directory:
+        return _open(profile_path, directory, kiosk, runner)
+
+
+def _open(profile_path, state_dir, kiosk, runner):
+    previous = _collect(state_dir, False, runner, keep=-1)
+    if previous["status"] not in ("none", "collected"):
+        raise RuntimeError("An existing viewer is active or unverified. Review or close it first.")
+    profile = load_profile(profile_path)
+    if profile.get("profile", "local") == "existing-windows":
+        raise RuntimeError(WINDOWS_MESSAGE)
+    state = runner(["virsh", "--readonly", "-c", profile["connection"],
+                    "domstate", profile["domain"]["uuid"]]).strip()
+    if state != "running":
+        raise RuntimeError("The selected VM must be running (it is: %s)." % (state or "unknown"))
+    viewer = shutil.which("virt-viewer")
+    if not viewer:
+        raise RuntimeError("Install virt-viewer first.")
+    unit = PREFIX + uuid.uuid4().hex + ".service"
+    description = "Roblox seat owned viewer " + unit
+    argv = viewer_argv(profile, kiosk, viewer)
+    record = {"schema_version": 1, "uid": os.getuid(), "unit": unit, "description": description,
+              "boot_id": boot_id(), "invocation_id": "", "launch_token": uuid.uuid4().hex,
+              "argv": argv, "purpose": "VM console viewer only"}
+    private_write(Path(state_dir) / "viewer.json", record)
+    command = ["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
+               "--unit", unit, "--description", description, "--service-type=exec",
+               "--property=KillMode=control-group", "--property=SendSIGKILL=no",
+               "--property=TimeoutStopSec=15s", "--property=Restart=no"]
+    for name in ENV_PASSTHROUGH:  # display routing only, never the whole environment
+        if os.environ.get(name):
+            command.append("--setenv=" + name)
+    # The service records its own systemd identity before exec'ing the viewer, so a
+    # crash after submission cannot leave an unrecorded viewer running.
+    worker = [sys.executable, str(Path(__file__).resolve()), "--record-and-exec",
+              str(state_dir), unit, record["launch_token"]]
+    runner(command + ["--"] + worker)
+    observed = inspect_unit(unit, runner)
+    invocation = observed.get("InvocationID", "")
+    if re.fullmatch(r"[0-9a-f]{32}", invocation):
+        candidate = {**record, "invocation_id": invocation}
+        if assess_session(candidate, observed, record["boot_id"]) == "owned":
+            private_write(Path(state_dir) / "viewer.json", candidate)
+    return _inventory(state_dir, runner)
+
+
+def record_and_exec(state_dir, unit, token, runner=run, executor=os.execv):
+    """Service-side handshake. No viewer starts until identity is durable."""
+    with session_lock(state_dir, blocking=True) as directory:
+        path = directory / "viewer.json"
+        if path.is_symlink():
+            raise RuntimeError("Refusing linked session state.")
+        record = json.loads(path.read_text())
+        invocation = os.environ.get("INVOCATION_ID", "")
+        boot = boot_id()
+        if (record.get("uid") != os.getuid() or record.get("unit") != unit or
+                record.get("launch_token") != token or record.get("boot_id") != boot or
+                not re.fullmatch(r"[0-9a-f]{32}", invocation) or
+                record.get("invocation_id") not in ("", invocation)):
+            raise RuntimeError("Service startup ownership differs; viewer not started.")
+        observed = inspect_unit(unit, runner)
+        candidate = {**record, "invocation_id": invocation}
+        if (assess_session(candidate, observed, boot) != "owned" or
+                observed.get("MainPID") != str(os.getpid())):
+            raise RuntimeError("Service invocation is not this process; viewer not started.")
+        argv = record.get("argv")
+        if (not isinstance(argv, list) or not argv or any(not isinstance(x, str) for x in argv)
+                or not Path(argv[0]).is_absolute()):
+            raise RuntimeError("Invalid recorded executable; viewer not started.")
+        private_write(path, candidate)
+    executor(argv[0], argv)
+
+
+# ---- desktop shortcut -------------------------------------------------------
+
+def desktop_arg(value):
+    # Desktop Entry Exec quoting, not shell quoting. A literal percent is a field-code escape.
+    return '"' + (str(value).replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
+                  .replace("$", "\\$").replace("%", "%%")) + '"'
+
+
+def write_owned(path, content, marker, mode=0o644):
+    path = Path(path)
+    if path.is_symlink():
+        raise RuntimeError("Refusing linked destination: %s" % path)
+    if path.exists() and marker not in path.read_text():
+        raise RuntimeError("An unrelated file occupies %s; preserve it first." % path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as stream:
+        stream.write(content)
+    path.chmod(mode)
+
+
+def install_shortcut(data_dir=None, runner=run, profile=None, state_dir=None):
+    base = Path(data_dir) if data_dir else Path(
+        os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share"))
+    apps = base / "applications"
+    command = [str(Path(__file__).resolve()), "open", "--kiosk"]
+    if profile:
+        command += ["--profile", str(Path(profile).absolute())]
+    if state_dir:
+        command += ["--state-dir", str(Path(state_dir).absolute())]
+    content = "\n".join([
+        "[Desktop Entry]", "Type=Application", "Name=Roblox Seat",
+        "Comment=Open the Roblox VM seat in a kiosk viewer",
+        "Exec=" + " ".join(desktop_arg(part) for part in command),
+        "Terminal=false", "Categories=Utility;", MARKER, ""])
+    target = apps / "roblox-seat.desktop"
+    write_owned(target, content, MARKER)
+    if shutil.which("update-desktop-database"):
+        try:
+            runner(["update-desktop-database", str(apps)])
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            pass  # cache refresh is a convenience only
+    return {"status": "installed", "desktop_file": str(target)}
+
+
+# ---- CLI --------------------------------------------------------------------
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--record-and-exec"]:
+        if len(argv) != 4:
+            raise SystemExit("Internal viewer service entry point; use roblox-seat open.")
+        record_and_exec(argv[1], argv[2], argv[3])
+        return 0
+    parser = argparse.ArgumentParser(prog="roblox-seat", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("open", "audit", "collect", "close-viewer", "install-shortcut"):
+        p = sub.add_parser(name)
+        p.add_argument("--profile", type=Path)
+        p.add_argument("--state-dir", type=Path)
+        if name == "open":
+            p.add_argument("--kiosk", action="store_true")
+    args = parser.parse_args(argv)
+    profile = args.profile or default_profile_path()
+    state = args.state_dir or default_state_dir()
+    try:
+        if os.geteuid() == 0:
+            raise RuntimeError("Run as the desktop user, without sudo.")
+        if args.command == "open":
+            result = open_viewer(profile, state, args.kiosk)
+        elif args.command == "audit":
+            result = inventory(state)
+        elif args.command == "collect":
+            result = collect(state)
+        elif args.command == "close-viewer":
+            result = collect(state, stop=True)
+        else:
+            result = install_shortcut(profile=args.profile, state_dir=args.state_dir)
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
