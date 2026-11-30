@@ -16,9 +16,10 @@
     -Action Collect   Archive a provably finished session as a receipt (JSON).
     -Action Status    Print the current session state as JSON. Changes nothing.
 
-    -DryRun (PowerOff only) does everything except run shutdown.exe and prints
-    the outcome as JSON. -TestDecision Yes|No (only with -DryRun) answers the
-    confirmation without showing it, for testing the decision path.
+    -DryRun (PowerOff only) reads the session and prints, as JSON, what Power off
+    would do. It never asks Studio to close, writes no state and never powers
+    off. -TestDecision Yes|No (only with -DryRun) answers the confirmation
+    without showing it, for testing the decision path.
 
     Dot-source this file to load the functions without running an action.
     Compatible with Windows PowerShell 5.1. See docs/windows-seat.md.
@@ -28,7 +29,7 @@ param(
     # Open | PowerOff | Collect | Status (checked in Invoke-SeatMain so the file can be dot-sourced).
     [string]$Action = '',
     [string]$ConfigPath = '',
-    # PowerOff only: run every step except the power command (Studio is still asked to close).
+    # PowerOff only: report what Power off would do, changing nothing.
     [switch]$DryRun,
     # PowerOff -DryRun only: Yes | No answers the confirmation without showing it.
     [string]$TestDecision = ''
@@ -235,6 +236,13 @@ function Move-StateFile {
             throw "Refusing to move outside the seat state directory or through a link: $candidate"
         }
     }
+    # Only a plain file is ever moved. A folder or link (checked without following it)
+    # fails closed so the caller stops instead of retaining something it cannot vouch for.
+    $sourceAttributes = Get-ItemAttributesNoFollow -Path $Path
+    if ($null -eq $sourceAttributes) { throw "Nothing to move: $Path" }
+    if (($sourceAttributes -band [IO.FileAttributes]::Directory) -or ($sourceAttributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to move a folder or link: $Path"
+    }
     if ($null -ne (Get-ItemAttributesNoFollow -Path $Destination)) { throw "Refusing to replace an existing file or link: $Destination" }
     Move-Item -LiteralPath ([IO.Path]::GetFullPath($Path)) -Destination ([IO.Path]::GetFullPath($Destination))
 }
@@ -342,6 +350,17 @@ function Get-SessionAssessment {
     $observedId = [long]0
     try { $observedId = [long]$Process.Id } catch { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
     if ($observedId -ne $recordedPid) { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
+    # Exit state first: an exited process (even a leftover handle whose name and start
+    # time can no longer be read) means nothing with this PID is running any more.
+    $exitKnown = $false
+    $exited = $false
+    try {
+        $exited = [bool]$Process.HasExited
+        $exitKnown = $true
+    } catch {
+        $exitKnown = $false
+    }
+    if ($exitKnown -and $exited) { return [PSCustomObject]@{ status = 'finished'; reason = 'exited' } }
     $nameKnown = $false
     $observedName = ''
     try {
@@ -365,9 +384,7 @@ function Get-SessionAssessment {
         $mismatch = 'unverifiable'
     }
     if ($null -eq $mismatch) {
-        $exited = $false
-        try { $exited = [bool]$Process.HasExited } catch { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
-        if ($exited) { return [PSCustomObject]@{ status = 'finished'; reason = 'exited' } }
+        if (-not $exitKnown) { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
         return [PSCustomObject]@{ status = 'owned'; reason = 'identity-match' }
     }
     if ($null -ne $CurrentBootTicks -and $null -ne $Record.boot_ticks) {
@@ -768,6 +785,31 @@ function Invoke-SeatOpen {
     return $outcome
 }
 
+function New-PowerOffDryRunResult {
+    param([string]$Outcome, [bool]$WouldCloseStudio = $false, [bool]$WouldCollect = $false, [string]$PowerCommand = '')
+    return [PSCustomObject]@{
+        outcome            = $Outcome
+        would_close_studio = $WouldCloseStudio
+        would_collect      = $WouldCollect
+        power_command      = $PowerCommand
+    }
+}
+
+function Get-PowerOffDryRunPlan {
+    # Read-only. The same inventory read and the same unverifiable abort as the real
+    # Power off, but it never asks Studio to close, never collects or writes state,
+    # never takes the lock, shows no message and never runs the power command.
+    param([Parameter(Mandatory = $true)][object]$Config)
+    $inventory = Get-SeatInventory
+    if ($inventory.status -eq 'unknown' -and $inventory.unknown_reason -cne 'reused') {
+        return (New-PowerOffDryRunResult -Outcome 'unverifiable')
+    }
+    $owned = ($inventory.status -eq 'owned')
+    $command = (Get-PowerCommand -PowerAction $Config.power_action) -join ' '
+    return (New-PowerOffDryRunResult -Outcome 'dry-run' -WouldCloseStudio $owned `
+            -WouldCollect ($owned -or $inventory.status -eq 'finished') -PowerCommand $command)
+}
+
 function Invoke-SeatPowerOff {
     [CmdletBinding()]
     param([string]$ConfigPath = '', [switch]$DryRun, [string]$TestDecision = '')
@@ -778,6 +820,7 @@ function Invoke-SeatPowerOff {
     try {
         $config = Read-SeatConfig -Path $paths.ConfigPath
     } catch {
+        if ($DryRun) { return (New-PowerOffDryRunResult -Outcome 'config-error') }
         Show-SeatMessage -Text (Get-SeatMessage -Name 'NeedsHelp') -Icon 'Warning'
         return 'config-error'
     }
@@ -788,7 +831,12 @@ function Invoke-SeatPowerOff {
     } else {
         $confirmed = Show-SeatConfirm -Text $question
     }
-    if (-not $confirmed) { return 'cancelled' }
+    if (-not $confirmed) {
+        if ($DryRun) { return (New-PowerOffDryRunResult -Outcome 'cancelled') }
+        return 'cancelled'
+    }
+    # A dry run stops here: it reports what would happen and changes nothing.
+    if ($DryRun) { return (Get-PowerOffDryRunPlan -Config $config) }
     Initialize-SeatStateDir
     $lock = Enter-SeatLock
     if ($null -eq $lock) {
@@ -834,9 +882,7 @@ function Invoke-SeatPowerOff {
         Show-SeatMessage -Text (Get-SeatMessage -Name 'StudioStillOpen') -Icon 'Warning'
         return $outcome
     }
-    $command = Get-PowerCommand -PowerAction $config.power_action
-    if ($DryRun) { return 'dry-run' }
-    if (-not (Invoke-PowerCommand -Command $command)) {
+    if (-not (Invoke-PowerCommand -Command (Get-PowerCommand -PowerAction $config.power_action))) {
         Show-SeatMessage -Text (Get-SeatMessage -Name 'PowerFailed') -Icon 'Warning'
         return 'power-failed'
     }
@@ -917,14 +963,17 @@ function Invoke-SeatMain {
         }
         'Open' { $null = Invoke-SeatOpen -ConfigPath $ConfigPath }
         'PowerOff' {
-            $outcome = Invoke-SeatPowerOff -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision
+            $result = Invoke-SeatPowerOff -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision
             if ($DryRun) {
                 ConvertTo-Json -InputObject ([ordered]@{
-                        action        = 'poweroff'
-                        dry_run       = $true
-                        test_decision = $TestDecision
-                        outcome       = $outcome
-                        executed      = $false
+                        action             = 'poweroff'
+                        dry_run            = $true
+                        test_decision      = $TestDecision
+                        outcome            = $result.outcome
+                        would_close_studio = $result.would_close_studio
+                        would_collect      = $result.would_collect
+                        power_command      = $result.power_command
+                        executed           = $false
                     }) -Depth 8
             }
         }
@@ -932,10 +981,13 @@ function Invoke-SeatMain {
     }
 }
 
-if ($MyInvocation.InvocationName -ne '.') {
+function Invoke-SeatEntry {
+    # Runs one action and turns any failure into the learner-facing outcome: last-error.json,
+    # the "ask a grown-up" message for Open/PowerOff (JSON for Collect/Status), exit code 1.
+    param([string]$Action, [string]$ConfigPath, [switch]$DryRun, [string]$TestDecision = '', [ref]$ExitCode)
+    $ExitCode.Value = 0
     try {
         Invoke-SeatMain -Action $Action -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision
-        exit 0
     } catch {
         $failure = $_.Exception.Message
         Write-SeatLastError -Action $Action -Message $failure
@@ -945,6 +997,12 @@ if ($MyInvocation.InvocationName -ne '.') {
             ConvertTo-Json -InputObject ([ordered]@{ action = $Action; status = 'error'; message = $failure }) -Depth 8
         }
         [Console]::Error.WriteLine($failure)
-        exit 1
+        $ExitCode.Value = 1
     }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $seatExitCode = 0
+    Invoke-SeatEntry -Action $Action -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision -ExitCode ([ref]$seatExitCode)
+    exit $seatExitCode
 }
