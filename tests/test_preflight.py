@@ -165,3 +165,13 @@ def test_one_mib_below_hard_floor_exits_1(tmp_path, capsys, profile, floor):
     assert status(r, "memory") == "FAIL"
     r = rvm.evaluate(inv(mem_total_mib=floor), rvm.PROFILES[profile])
     assert status(r, "memory") != "FAIL"
+
+
+@pytest.mark.parametrize("kw", [
+    dict(mem_total_mib="16384"), dict(mem_total_mib=True), dict(logical_cpus=True),
+    dict(logical_cpus="8"), dict(mem_total_mib=16384.9), dict(mem_total_mib=-5),
+    dict(arch=None), dict(arch=["x86_64"]), dict(logical_cpus=0),
+    dict(gpu_renderer=5),
+])
+def test_invalid_numeric_or_arch_fields_exit_2(tmp_path, kw):
+    assert rvm.main(["doctor", "--inventory", write_inv(tmp_path, **kw)]) == 2
