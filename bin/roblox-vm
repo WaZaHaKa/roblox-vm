@@ -60,6 +60,8 @@ class HostInventory:
                     raise ValueError(f"{key} must be null or a JSON integer >= {minimum}")
             if "other_vms_mib" in d and (type(d["other_vms_mib"]) is not int or d["other_vms_mib"] < 0):
                 raise ValueError("other_vms_mib must be a JSON integer >= 0")
+            if d.get("physical_cores") is not None and d["physical_cores"] > d["logical_cpus"]:
+                raise ValueError("physical_cores must not exceed logical_cpus")
             disk_free = float(d["disk_free_gib"])
             if not math.isfinite(disk_free) or disk_free < 0:
                 raise ValueError("disk_free_gib must be a finite non-negative JSON number")
@@ -160,7 +162,7 @@ def facts_from_dict(d: dict) -> dict:
     try:
         if not isinstance(d, dict):
             raise ValueError("facts must be a JSON object")
-        return {
+        facts = {
             "total_gib": num("total_gib", False),
             "available_gib": num("available_gib", True),
             "logical_cpus": integer("logical_cpus", False, 1),
@@ -168,6 +170,9 @@ def facts_from_dict(d: dict) -> dict:
             "other_vms_gib": num("other_vms_gib", False) if "other_vms_gib" in d else 0.0,
             "disk_free_gib": num("disk_free_gib", True),
         }
+        if facts["physical_cores"] is not None and facts["physical_cores"] > facts["logical_cpus"]:
+            raise ValueError("physical_cores must not exceed logical_cpus")
+        return facts
     except (TypeError, ValueError, OverflowError) as e:
         raise ValueError(f"invalid facts: {e}") from None
 
@@ -205,7 +210,7 @@ def recommend(facts: dict, tier: Optional[str] = None) -> dict:
 
     reasons = []
     held = f" ({other:.1f} GiB held by other VMs)" if other else ""
-    reasons.append(f"RAM {total:.1f} GiB{held} \u2192 {effective:.1f} GiB usable")
+    reasons.append(f"RAM {total:.1f} GiB{held} -> {effective:.1f} GiB usable")
     if other == 0:
         reasons.append("other running VMs were not inspected (0 GiB assumed); give --inventory/--facts to account for them")
     reasons.append(f"{logical} logical CPUs"
@@ -280,13 +285,27 @@ def evaluate(inv: HostInventory, prof: Profile) -> Report:
         add("kvm-device", PASS if inv.kvm_accessible else FAIL,
             "/dev/kvm usable" if inv.kvm_accessible else "/dev/kvm missing or not accessible to this user")
 
-        need = prof.guest_ram_mib + prof.host_reserve_mib
-        if inv.mem_total_mib < need:
-            s, d = FAIL, f"{inv.mem_total_mib} MiB < {need} MiB (guest {prof.guest_ram_mib} + host reserve)"
-        elif inv.mem_total_mib < prof.host_ram_target_mib * MEM_SLACK:
-            s, d = WARN, f"{inv.mem_total_mib} MiB below {prof.host_ram_target_mib} MiB host target"
+        tier = next((t for t in TIERS if t["name"] == prof.name), None)
+        if tier is not None:
+            # Same rule as `recommend`: usable RAM after other running VMs.
+            eff = (inv.mem_total_mib - inv.other_vms_mib) / 1024
+            floor = tier["floor_gib"]
+            want = max(floor, tier["recommended_gib"] * MEM_SLACK)
+            held = f" ({inv.other_vms_mib / 1024:.1f} GiB held by other VMs)" if inv.other_vms_mib else ""
+            if eff < floor:
+                s, d = FAIL, f"{eff:.1f} GiB usable{held} < {floor} GiB floor"
+            elif eff < want:
+                s, d = WARN, f"{eff:.1f} GiB usable{held} < {want:.1f} GiB needed to fit {prof.name}"
+            else:
+                s, d = PASS, f"{eff:.1f} GiB usable{held} for the {prof.name} tier (needs {want:.1f} GiB)"
         else:
-            s, d = PASS, f"{inv.mem_total_mib} MiB for a {prof.guest_ram_mib} MiB guest"
+            need = prof.guest_ram_mib + prof.host_reserve_mib
+            if inv.mem_total_mib < need:
+                s, d = FAIL, f"{inv.mem_total_mib} MiB < {need} MiB (guest {prof.guest_ram_mib} + host reserve)"
+            elif inv.mem_total_mib < prof.host_ram_target_mib * MEM_SLACK:
+                s, d = WARN, f"{inv.mem_total_mib} MiB below {prof.host_ram_target_mib} MiB host target"
+            else:
+                s, d = PASS, f"{inv.mem_total_mib} MiB for a {prof.guest_ram_mib} MiB guest"
         add("memory", s, d)
         if prof.experiment:
             add("guest-size", WARN, f"{prof.guest_ram_mib} MiB guest is an experiment, not a promised configuration")

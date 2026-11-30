@@ -210,7 +210,7 @@ def test_local_profiles_keep_default_reserve():
 
 @pytest.mark.parametrize("name,row", TIER_ROWS.items())
 def test_tier_floor_boundary(tmp_path, capsys, name, row):
-    floor = row[0] + row[1]
+    floor = next(t["floor_gib"] for t in rvm.TIERS if t["name"] == name) * 1024
     kw = dict(logical_cpus=16)
     assert rvm.main(["doctor", "--profile", name, "--inventory", write_inv(tmp_path, mem_total_mib=floor - 1, **kw)]) == 1
     capsys.readouterr()
@@ -220,9 +220,12 @@ def test_tier_floor_boundary(tmp_path, capsys, name, row):
 
 @pytest.mark.parametrize("name,row", TIER_ROWS.items())
 def test_tier_target_boundary_warns(name, row):
-    target = row[2]
-    below = int(target * rvm.MEM_SLACK) - 1
-    at = -(-int(target * rvm.MEM_SLACK * 1000) // 1000)
+    t = next(t for t in rvm.TIERS if t["name"] == name)
+    threshold = max(t["floor_gib"], t["recommended_gib"] * 0.95) * 1024
+    if threshold == t["floor_gib"] * 1024:
+        pytest.skip("floor is the WARN threshold for this tier (no separate WARN band)")
+    below = int(threshold) - 1
+    at = -(-int(threshold * 1000) // 1000)
     assert status(rvm.evaluate(inv(mem_total_mib=below, logical_cpus=16), rvm.PROFILES[name]), "memory") == "WARN"
     assert status(rvm.evaluate(inv(mem_total_mib=at, logical_cpus=16), rvm.PROFILES[name]), "memory") == "PASS"
 
@@ -246,9 +249,11 @@ def test_only_low_has_experiment_warn(name):
     dict(arch="aarch64"), dict(gpu_renderer="llvmpipe"),
 ])
 def test_medium_equals_local(kw):
+    # Only the memory row differs: a tier uses the tier-table rule, local keeps its own.
     a = rvm.evaluate(inv(**kw), rvm.PROFILES["local"])
     b = rvm.evaluate(inv(**kw), rvm.PROFILES["medium"])
-    assert a.checks == b.checks and a.ok == b.ok
+    rest = lambda r: [c for c in r.checks if c.name != "memory"]
+    assert rest(a) == rest(b)
 
 
 def test_invalid_profile_lists_new_names(tmp_path, capsys):
@@ -338,7 +343,7 @@ def test_manual_low_below_floor_is_wont_fit():
 
 def test_other_vms_reason_wording():
     held = rvm.recommend(_facts(24, None, 12, 6, 8, None))["reasons"][0]
-    assert held == "RAM 24.0 GiB (8.0 GiB held by other VMs) → 16.0 GiB usable"
+    assert held == "RAM 24.0 GiB (8.0 GiB held by other VMs) -> 16.0 GiB usable"
     assert any("not inspected" in r for r in rvm.recommend(_facts(24, None, 12, 6, 0, None))["reasons"])
 
 
@@ -395,3 +400,74 @@ def test_live_recommend_spawns_nothing_and_notes_other_vms(capsys):
     assert rvm.main(["recommend", "--json"]) in (0, 1)
     res = json.loads(capsys.readouterr().out)
     assert any("not inspected" in r for r in res["reasons"])
+
+
+# ---- doctor memory row agrees with the tier rule (R30) ----
+
+def _mem(tmp_path, capsys, *args, **kw):
+    code = rvm.main(["doctor", "--json", "--inventory", write_inv(tmp_path, **kw), *args])
+    d = json.loads(capsys.readouterr().out)
+    return code, next(c for c in d["checks"] if c["name"] == "memory"), d
+
+
+def test_doctor_auto_119_gib_memory_fails(tmp_path, capsys):
+    code, mem, d = _mem(tmp_path, capsys, mem_total_mib=round(11.9 * 1024), logical_cpus=4)
+    assert code == 1 and mem["status"] == "FAIL" and d["profile"] == "low"
+    assert "12" in mem["detail"]
+
+
+def test_doctor_auto_125_gib_memory_passes(tmp_path, capsys):
+    code, mem, d = _mem(tmp_path, capsys, mem_total_mib=round(12.5 * 1024), logical_cpus=4)
+    assert d["profile"] == "low" and mem["status"] == "PASS"
+
+
+def test_doctor_tier_other_vms_below_floor_fails(tmp_path, capsys):
+    # 16 GiB total, 4 GiB held elsewhere -> 12 effective: medium floor is 14.
+    code, mem, _ = _mem(tmp_path, capsys, "--profile", "medium", mem_total_mib=16384,
+                        other_vms_mib=4096, logical_cpus=8)
+    assert code == 1 and mem["status"] == "FAIL"
+    assert "12.0" in mem["detail"] and "14" in mem["detail"]
+
+
+def test_doctor_tier_other_vms_warn_band(tmp_path, capsys):
+    # medium: effective 15.0 is >= floor 14 but < 15.2 -> WARN
+    _, mem, _ = _mem(tmp_path, capsys, "--profile", "medium", mem_total_mib=16384,
+                     other_vms_mib=1024, logical_cpus=8)
+    assert mem["status"] == "WARN"
+
+
+def test_doctor_tier_floor_is_floor_gib_not_guest_plus_reserve(tmp_path, capsys):
+    # medium guest+reserve = 12 GiB, floor_gib = 14: 13 GiB must FAIL for a tier.
+    _, mem, _ = _mem(tmp_path, capsys, "--profile", "medium", mem_total_mib=13 * 1024, logical_cpus=8)
+    assert mem["status"] == "FAIL"
+
+
+def test_non_tier_profile_memory_unchanged_by_other_vms():
+    r = rvm.evaluate(inv(mem_total_mib=16384, other_vms_mib=8192), rvm.PROFILES["local"])
+    assert status(r, "memory") == "PASS"
+    r = rvm.evaluate(inv(mem_total_mib=12288), rvm.PROFILES["local"])
+    assert status(r, "memory") == "WARN"
+
+
+# ---- physical_cores must not exceed logical_cpus ----
+
+def test_inventory_physical_cores_above_logical_exits_2(tmp_path, capsys):
+    p = write_inv(tmp_path, logical_cpus=4, physical_cores=8)
+    for cmd in ("doctor", "recommend"):
+        assert rvm.main([cmd, "--inventory", p]) == 2
+        assert "physical_cores" in capsys.readouterr().err
+    assert rvm.main(["doctor", "--inventory", write_inv(tmp_path, logical_cpus=4, physical_cores=4)]) in (0, 1)
+
+
+def test_facts_physical_cores_above_logical_exits_2(tmp_path, capsys):
+    f = tmp_path / "facts.json"
+    f.write_text(json.dumps(_facts(16, None, 4, 8, 0, None)))
+    assert rvm.main(["recommend", "--facts", str(f)]) == 2
+    assert "physical_cores" in capsys.readouterr().err
+    f.write_text(json.dumps(_facts(16, None, 4, 4, 0, None)))
+    assert rvm.main(["recommend", "--facts", str(f)]) == 0
+
+
+def test_reasons_are_ascii():
+    res = rvm.recommend(_facts(24, None, 12, 6, 8, 50))
+    assert all(r.isascii() for r in res["reasons"])
