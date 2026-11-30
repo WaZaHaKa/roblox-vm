@@ -16,6 +16,10 @@
     -Action Collect   Archive a provably finished session as a receipt (JSON).
     -Action Status    Print the current session state as JSON. Changes nothing.
 
+    -DryRun (PowerOff only) does everything except run shutdown.exe and prints
+    the outcome as JSON. -TestDecision Yes|No (only with -DryRun) answers the
+    confirmation without showing it, for testing the decision path.
+
     Dot-source this file to load the functions without running an action.
     Compatible with Windows PowerShell 5.1. See docs/windows-seat.md.
 #>
@@ -23,7 +27,11 @@
 param(
     # Open | PowerOff | Collect | Status (checked in Invoke-SeatMain so the file can be dot-sourced).
     [string]$Action = '',
-    [string]$ConfigPath = ''
+    [string]$ConfigPath = '',
+    # PowerOff only: run every step except the power command (Studio is still asked to close).
+    [switch]$DryRun,
+    # PowerOff -DryRun only: Yes | No answers the confirmation without showing it.
+    [string]$TestDecision = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -125,6 +133,31 @@ function Test-PathUnder {
     return $full.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-ItemAttributesNoFollow {
+    # Attributes of the item itself, or $null when nothing exists at Path.
+    # A link is never followed, so a dangling symlink or junction still counts
+    # as an existing link (Test-Path would follow it and report nothing there).
+    # Any other failure (access denied, bad path) is rethrown for the caller.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        return [IO.File]::GetAttributes($Path)
+    } catch {
+        $failure = $_.Exception
+        while ($failure -is [System.Management.Automation.MethodInvocationException] -and $null -ne $failure.InnerException) {
+            $failure = $failure.InnerException
+        }
+        if ($failure -is [IO.FileNotFoundException] -or $failure -is [IO.DirectoryNotFoundException]) { return $null }
+        throw
+    }
+}
+
+function Test-AttributesArePlainDirectory {
+    param([object]$Attributes)
+    if ($null -eq $Attributes) { return $false }
+    return ((($Attributes -band [IO.FileAttributes]::Directory) -ne 0) -and
+        (($Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0))
+}
+
 function Test-ReparseFree {
     # True when no existing item from Path up to and including Root is a
     # reparse point (symlink, junction, mount point, cloud placeholder).
@@ -139,9 +172,8 @@ function Test-ReparseFree {
     if (-not [string]::Equals($current, $rootFull, [StringComparison]::OrdinalIgnoreCase) -and
         -not (Test-PathUnder -Path $current -Root $rootFull)) { return $false }
     while ($true) {
-        if (Test-Path -LiteralPath $current) {
-            if (Test-IsReparsePoint (Get-Item -LiteralPath $current -Force)) { return $false }
-        }
+        try { $attributes = Get-ItemAttributesNoFollow -Path $current } catch { return $false }
+        if ($null -ne $attributes -and ($attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
         if ([string]::Equals($current, $rootFull, [StringComparison]::OrdinalIgnoreCase)) { return $true }
         $parent = [IO.Path]::GetDirectoryName($current)
         if ([string]::IsNullOrEmpty($parent)) { return $false }
@@ -152,9 +184,9 @@ function Test-ReparseFree {
 function Test-SeatStateSafe {
     $paths = Get-SeatPaths
     foreach ($dir in @($paths.VendorDir, $paths.BaseDir, $paths.StateDir, $paths.ReceiptsDir, $paths.RetainedDir)) {
-        if (-not (Test-Path -LiteralPath $dir)) { continue }
-        $item = Get-Item -LiteralPath $dir -Force
-        if (-not $item.PSIsContainer -or (Test-IsReparsePoint $item)) { return $false }
+        try { $attributes = Get-ItemAttributesNoFollow -Path $dir } catch { return $false }
+        if ($null -eq $attributes) { continue }
+        if (-not (Test-AttributesArePlainDirectory $attributes)) { return $false }
     }
     return $true
 }
@@ -162,9 +194,8 @@ function Test-SeatStateSafe {
 function Initialize-SeatStateDir {
     $paths = Get-SeatPaths
     foreach ($dir in @($paths.VendorDir, $paths.BaseDir, $paths.StateDir, $paths.ReceiptsDir, $paths.RetainedDir)) {
-        if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
-        $item = Get-Item -LiteralPath $dir -Force
-        if (-not $item.PSIsContainer -or (Test-IsReparsePoint $item)) {
+        if ($null -eq (Get-ItemAttributesNoFollow -Path $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        if (-not (Test-AttributesArePlainDirectory (Get-ItemAttributesNoFollow -Path $dir))) {
             throw "Seat state path is not a plain directory: $dir"
         }
     }
@@ -204,7 +235,7 @@ function Move-StateFile {
             throw "Refusing to move outside the seat state directory or through a link: $candidate"
         }
     }
-    if (Test-Path -LiteralPath $Destination) { throw "Refusing to replace an existing file: $Destination" }
+    if ($null -ne (Get-ItemAttributesNoFollow -Path $Destination)) { throw "Refusing to replace an existing file or link: $Destination" }
     Move-Item -LiteralPath ([IO.Path]::GetFullPath($Path)) -Destination ([IO.Path]::GetFullPath($Destination))
 }
 
@@ -287,39 +318,73 @@ function Test-PlacePath {
     return (Test-ReparseFree -Root $projectFull -Path $full)
 }
 
-function Test-OwnedSession {
-    # "owned"    the recorded process is alive: same PID, same name, exact same start ticks.
-    # "finished" no process has the recorded PID, the recorded process has exited, or the
-    #            record is from an earlier boot (nothing from that boot can still run).
-    # "unknown"  anything else, including a reused PID in the same boot. Never guessed.
+function Get-SessionAssessment {
+    # Returns { status; reason }:
+    #   owned     identity-match  the recorded process is alive: same PID, same name, exact same start ticks.
+    #   finished  pid-gone        no process has the recorded PID.
+    #             exited          the recorded process has exited.
+    #             earlier-boot    the record is from an earlier boot; nothing from that boot can still run.
+    #   unknown   reused          the PID is held by a process whose name or exact start time was READ and
+    #                             differs. A PID belongs to one live process, so the recorded Studio has ended.
+    #             unverifiable    the record is malformed or out of range, or the identity could not be read.
+    #                             Nothing can be concluded; callers must not act as if Studio has ended.
     param([object]$Record, [object]$Process, [object]$CurrentBootTicks = $null)
-    if ($null -eq $Record) { return 'unknown' }
+    if ($null -eq $Record) { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
     $recordedPid = [long]0
     $recordedStart = [long]0
-    if (-not [long]::TryParse([string]$Record.pid, [ref]$recordedPid) -or $recordedPid -le 0) { return 'unknown' }
-    if (-not [long]::TryParse([string]$Record.start_ticks, [ref]$recordedStart) -or $recordedStart -le 0) { return 'unknown' }
-    if ($null -eq $Process) { return 'finished' }
-    $identical = $false
-    try {
-        $identical = (([long]$Process.Id -eq $recordedPid) -and
-            ([string]$Process.ProcessName -eq 'RobloxStudioBeta') -and
-            ($Process.StartTime.ToUniversalTime().Ticks -eq $recordedStart))
-    } catch {
-        $identical = $false
+    if (-not [long]::TryParse([string]$Record.pid, [ref]$recordedPid) -or $recordedPid -le 0 -or $recordedPid -gt [int]::MaxValue) {
+        return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' }
     }
-    if ($identical) {
+    if (-not [long]::TryParse([string]$Record.start_ticks, [ref]$recordedStart) -or $recordedStart -le 0) {
+        return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' }
+    }
+    if ($null -eq $Process) { return [PSCustomObject]@{ status = 'finished'; reason = 'pid-gone' } }
+    $observedId = [long]0
+    try { $observedId = [long]$Process.Id } catch { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
+    if ($observedId -ne $recordedPid) { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
+    $nameKnown = $false
+    $observedName = ''
+    try {
+        $observedName = [string]$Process.ProcessName
+        $nameKnown = $true
+    } catch {
+        $nameKnown = $false
+    }
+    $startKnown = $false
+    $observedStart = [long]0
+    try {
+        $observedStart = [long]$Process.StartTime.ToUniversalTime().Ticks
+        $startKnown = $true
+    } catch {
+        $startKnown = $false
+    }
+    $mismatch = $null
+    if (($nameKnown -and $observedName -ne 'RobloxStudioBeta') -or ($startKnown -and $observedStart -ne $recordedStart)) {
+        $mismatch = 'reused'
+    } elseif (-not $nameKnown -or -not $startKnown) {
+        $mismatch = 'unverifiable'
+    }
+    if ($null -eq $mismatch) {
         $exited = $false
-        try { $exited = [bool]$Process.HasExited } catch { return 'unknown' }
-        if ($exited) { return 'finished' }
-        return 'owned'
+        try { $exited = [bool]$Process.HasExited } catch { return [PSCustomObject]@{ status = 'unknown'; reason = 'unverifiable' } }
+        if ($exited) { return [PSCustomObject]@{ status = 'finished'; reason = 'exited' } }
+        return [PSCustomObject]@{ status = 'owned'; reason = 'identity-match' }
     }
     if ($null -ne $CurrentBootTicks -and $null -ne $Record.boot_ticks) {
         $recordedBoot = [long]0
         if ([long]::TryParse([string]$Record.boot_ticks, [ref]$recordedBoot) -and $recordedBoot -gt 0) {
-            if ([Math]::Abs($recordedBoot - [long]$CurrentBootTicks) -gt [TimeSpan]::FromMinutes(5).Ticks) { return 'finished' }
+            if ([Math]::Abs($recordedBoot - [long]$CurrentBootTicks) -gt [TimeSpan]::FromMinutes(5).Ticks) {
+                return [PSCustomObject]@{ status = 'finished'; reason = 'earlier-boot' }
+            }
         }
     }
-    return 'unknown'
+    return [PSCustomObject]@{ status = 'unknown'; reason = $mismatch }
+}
+
+function Test-OwnedSession {
+    # "owned" | "finished" | "unknown"; Get-SessionAssessment gives the reason.
+    param([object]$Record, [object]$Process, [object]$CurrentBootTicks = $null)
+    return (Get-SessionAssessment -Record $Record -Process $Process -CurrentBootTicks $CurrentBootTicks).status
 }
 
 function Get-PowerCommand {
@@ -468,23 +533,38 @@ function Get-CurrentBootTicks {
 }
 
 function Get-SeatInventory {
+    # status: none | owned | finished | unknown. For unknown, unknown_reason is
+    # "reused" (the recorded Studio provably ended) or "unverifiable" (no conclusion).
     $paths = Get-SeatPaths
-    $result = [PSCustomObject]@{ status = 'none'; reason = ''; record = $null; process = $null }
+    $result = [PSCustomObject]@{ status = 'none'; unknown_reason = ''; reason = ''; record = $null; process = $null }
     if (-not (Test-SeatStateSafe)) {
         $result.status = 'unknown'
+        $result.unknown_reason = 'unverifiable'
         $result.reason = 'The seat state directory contains a link; nothing was changed.'
         return $result
     }
-    if (-not (Test-Path -LiteralPath $paths.RecordPath)) { return $result }
-    if (-not (Test-ReparseFree -Root $paths.StateDir -Path $paths.RecordPath)) {
+    $recordAttributes = $null
+    try {
+        $recordAttributes = Get-ItemAttributesNoFollow -Path $paths.RecordPath
+    } catch {
         $result.status = 'unknown'
-        $result.reason = 'The session record is a link; retained.'
+        $result.unknown_reason = 'unverifiable'
+        $result.reason = 'The session record could not be inspected; retained.'
+        return $result
+    }
+    if ($null -eq $recordAttributes) { return $result }
+    if (($recordAttributes -band [IO.FileAttributes]::ReparsePoint) -or ($recordAttributes -band [IO.FileAttributes]::Directory) -or
+        -not (Test-ReparseFree -Root $paths.StateDir -Path $paths.RecordPath)) {
+        $result.status = 'unknown'
+        $result.unknown_reason = 'unverifiable'
+        $result.reason = 'The session record is a link or a folder; retained.'
         return $result
     }
     try {
         $result.record = Read-StateJson -Path $paths.RecordPath
     } catch {
         $result.status = 'unknown'
+        $result.unknown_reason = 'unverifiable'
         $result.reason = 'The session record could not be read; retained.'
         return $result
     }
@@ -492,8 +572,16 @@ function Get-SeatInventory {
     if ([long]::TryParse([string]$result.record.pid, [ref]$recordedPid) -and $recordedPid -gt 0 -and $recordedPid -le [int]::MaxValue) {
         $result.process = Get-SeatProcess -Id ([int]$recordedPid)
     }
-    $result.status = Test-OwnedSession -Record $result.record -Process $result.process -CurrentBootTicks (Get-CurrentBootTicks)
-    if ($result.status -eq 'unknown') { $result.reason = 'The recorded PID now belongs to a different process, or its identity could not be read; retained.' }
+    $assessment = Get-SessionAssessment -Record $result.record -Process $result.process -CurrentBootTicks (Get-CurrentBootTicks)
+    $result.status = $assessment.status
+    if ($assessment.status -eq 'unknown') {
+        $result.unknown_reason = $assessment.reason
+        if ($assessment.reason -eq 'reused') {
+            $result.reason = 'The recorded PID now belongs to a different process, so the recorded Studio has ended; retained.'
+        } else {
+            $result.reason = 'The session record is malformed or its process identity could not be read; retained.'
+        }
+    }
     if ($result.status -ne 'owned') { $result.process = $null }
     return $result
 }
@@ -531,18 +619,20 @@ function Invoke-SeatCollectCore {
     $paths = Get-SeatPaths
     $inventory = Get-SeatInventory
     $outcome = [PSCustomObject]@{
-        status  = $inventory.status
-        reason  = $inventory.reason
-        record  = $inventory.record
-        process = $inventory.process
-        receipt = $null
-        pruned  = $null
+        status         = $inventory.status
+        unknown_reason = $inventory.unknown_reason
+        reason         = $inventory.reason
+        record         = $inventory.record
+        process        = $inventory.process
+        receipt        = $null
+        pruned         = $null
     }
     if ($inventory.status -eq 'finished') {
         $name = $null
         try { $name = Get-ReceiptName -Record $inventory.record } catch { $name = $null }
         if ($null -eq $name) {
             $outcome.status = 'unknown'
+            $outcome.unknown_reason = 'unverifiable'
             $outcome.reason = 'The finished session record has no valid start time; retained.'
         } else {
             $receiptPath = Join-Path $paths.ReceiptsDir $name
@@ -570,7 +660,7 @@ function Move-RecordToRetained {
     $name = $null
     try { $name = Get-ReceiptName -Record $Record } catch { $name = 'session-unreadable-' + [DateTime]::UtcNow.Ticks + '.json' }
     $destination = Join-Path $paths.RetainedDir $name
-    if (Test-Path -LiteralPath $destination) {
+    if ($null -ne (Get-ItemAttributesNoFollow -Path $destination)) {
         $destination = Join-Path $paths.RetainedDir ('retained-' + [DateTime]::UtcNow.Ticks + '-' + $name)
     }
     Move-StateFile -Path $paths.RecordPath -Destination $destination
@@ -680,7 +770,9 @@ function Invoke-SeatOpen {
 
 function Invoke-SeatPowerOff {
     [CmdletBinding()]
-    param([string]$ConfigPath = '')
+    param([string]$ConfigPath = '', [switch]$DryRun, [string]$TestDecision = '')
+    if ($TestDecision -and $TestDecision -ne 'Yes' -and $TestDecision -ne 'No') { throw "-TestDecision must be 'Yes' or 'No'." }
+    if ($TestDecision -and -not $DryRun) { throw '-TestDecision is allowed only with -DryRun.' }
     $paths = Get-SeatPaths -ConfigPath $ConfigPath
     $config = $null
     try {
@@ -689,7 +781,14 @@ function Invoke-SeatPowerOff {
         Show-SeatMessage -Text (Get-SeatMessage -Name 'NeedsHelp') -Icon 'Warning'
         return 'config-error'
     }
-    if (-not (Show-SeatConfirm -Text (Get-SeatMessage -Name 'ConfirmPowerOff'))) { return 'cancelled' }
+    $question = Get-SeatMessage -Name 'ConfirmPowerOff'
+    if ($DryRun) { $question = 'TEST ONLY - this computer will stay on.' + "`r`n`r`n" + $question }
+    if ($TestDecision) {
+        $confirmed = ($TestDecision -eq 'Yes')
+    } else {
+        $confirmed = Show-SeatConfirm -Text $question
+    }
+    if (-not $confirmed) { return 'cancelled' }
     Initialize-SeatStateDir
     $lock = Enter-SeatLock
     if ($null -eq $lock) {
@@ -710,20 +809,34 @@ function Invoke-SeatPowerOff {
             } else {
                 $outcome = 'still-open'
             }
+        } elseif ($inventory.status -eq 'unknown' -and $inventory.unknown_reason -cne 'reused') {
+            # Only a provably reused PID shows the recorded Studio has ended. A linked,
+            # unreadable or unreadable-identity record proves nothing: stop here.
+            $outcome = 'unverifiable'
         }
         if ($null -eq $outcome) {
             $collected = Invoke-SeatCollectCore -StopRequested:$closedStudio
-            if ($collected.status -eq 'owned') { $outcome = 'still-open' }
+            if ($collected.status -eq 'owned') {
+                $outcome = 'still-open'
+            } elseif ($collected.status -eq 'unknown' -and $collected.unknown_reason -cne 'reused') {
+                $outcome = 'unverifiable'
+            }
         }
     } finally {
         $lock.Dispose()
+    }
+    if ($outcome -eq 'unverifiable') {
+        Show-SeatMessage -Text (Get-SeatMessage -Name 'NeedsHelp') -Icon 'Warning'
+        return 'unverifiable'
     }
     if ($null -ne $outcome) {
         # Never power off over an open Studio: the learner saves or closes it first.
         Show-SeatMessage -Text (Get-SeatMessage -Name 'StudioStillOpen') -Icon 'Warning'
         return $outcome
     }
-    if (-not (Invoke-PowerCommand -Command (Get-PowerCommand -PowerAction $config.power_action))) {
+    $command = Get-PowerCommand -PowerAction $config.power_action
+    if ($DryRun) { return 'dry-run' }
+    if (-not (Invoke-PowerCommand -Command $command)) {
         Show-SeatMessage -Text (Get-SeatMessage -Name 'PowerFailed') -Icon 'Warning'
         return 'power-failed'
     }
@@ -745,12 +858,13 @@ function Get-SeatStatusReport {
     }
     return [ordered]@{
         action    = 'status'
-        status    = $inventory.status
-        reason    = $inventory.reason
-        record    = $inventory.record
-        retained  = $retained
-        receipts  = $receiptCount
-        state_dir = $paths.StateDir
+        status         = $inventory.status
+        unknown_reason = $inventory.unknown_reason
+        reason         = $inventory.reason
+        record         = $inventory.record
+        retained       = $retained
+        receipts       = $receiptCount
+        state_dir      = $paths.StateDir
     }
 }
 
@@ -769,8 +883,9 @@ function Write-SeatLastError {
 }
 
 function Invoke-SeatMain {
-    param([string]$Action, [string]$ConfigPath)
+    param([string]$Action, [string]$ConfigPath, [switch]$DryRun, [string]$TestDecision = '')
     if ($env:OS -ne 'Windows_NT') { throw 'The seat scripts require Windows.' }
+    if (($DryRun -or $TestDecision) -and $Action -ne 'PowerOff') { throw '-DryRun and -TestDecision apply only to -Action PowerOff.' }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
         if ($identity.User.Value -eq 'S-1-5-18') { throw 'Run the seat as the learner account, not SYSTEM.' }
@@ -792,6 +907,7 @@ function Invoke-SeatMain {
             ConvertTo-Json -InputObject ([ordered]@{
                     action        = 'collect'
                     status        = $collected.status
+                    unknown_reason = $collected.unknown_reason
                     reason        = $collected.reason
                     record        = $collected.record
                     receipt       = $collected.receipt
@@ -800,14 +916,25 @@ function Invoke-SeatMain {
                 }) -Depth 8
         }
         'Open' { $null = Invoke-SeatOpen -ConfigPath $ConfigPath }
-        'PowerOff' { $null = Invoke-SeatPowerOff -ConfigPath $ConfigPath }
-        default { throw 'Usage: Seat.ps1 -Action Open|PowerOff|Collect|Status [-ConfigPath <path>]' }
+        'PowerOff' {
+            $outcome = Invoke-SeatPowerOff -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision
+            if ($DryRun) {
+                ConvertTo-Json -InputObject ([ordered]@{
+                        action        = 'poweroff'
+                        dry_run       = $true
+                        test_decision = $TestDecision
+                        outcome       = $outcome
+                        executed      = $false
+                    }) -Depth 8
+            }
+        }
+        default { throw 'Usage: Seat.ps1 -Action Open|PowerOff|Collect|Status [-ConfigPath <path>] [-DryRun [-TestDecision Yes|No]]' }
     }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        Invoke-SeatMain -Action $Action -ConfigPath $ConfigPath
+        Invoke-SeatMain -Action $Action -ConfigPath $ConfigPath -DryRun:$DryRun -TestDecision $TestDecision
         exit 0
     } catch {
         $failure = $_.Exception.Message

@@ -51,6 +51,34 @@ def strip_comments(text):
     return "\n".join(_strip_line_comment(line) for line in text.splitlines())
 
 
+def code_of(path):
+    """Comment-free source: positional and order checks must not be satisfied by comments."""
+    return strip_comments(read(path))
+
+
+def strip_strings(code):
+    """Empty every quoted string literal (keeps the quotes) so syntax rules ignore message text."""
+    out = []
+    for line in code.splitlines():
+        result, quote, i = [], None, 0
+        while i < len(line):
+            ch = line[i]
+            if quote:
+                if quote == '"' and ch == "`":
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+                    result.append(ch)
+            else:
+                if ch in "'\"":
+                    quote = ch
+                result.append(ch)
+            i += 1
+        out.append("".join(result))
+    return "\n".join(out)
+
+
 def statements(text):
     """Comment-free logical statements: joins backtick and trailing-pipe continuations, splits on ';'."""
     code = strip_comments(text)
@@ -101,6 +129,11 @@ def function_bodies(text):
 def enclosing_function(bodies, position):
     inside = [(end - start, name) for name, (start, end, _) in bodies.items() if start <= position < end]
     return min(inside)[1] if inside else None
+
+
+def close_window_calls(text):
+    """Every CloseMainWindow mention in code (any spacing before the parentheses, comments ignored)."""
+    return [m.start() for m in re.finditer(r"\bCloseMainWindow\b", strip_comments(text))]
 
 
 # --------------------------------------------------------------------------
@@ -177,13 +210,44 @@ PS7_ONLY = {
     "-AsByteStream": r"(?i)-AsByteStream\b",
     "$PSStyle": r"(?i)\$PSStyle\b",
     "clean block": r"(?im)^\s*clean\s*\{",
+    # cond ? a : b  (a '?' after an operand, not the '| ?' Where-Object alias, then ' : ').
+    "ternary": r"[\w)\]'\"]\s+\?\s+[^\s{?][^\n]*?\s:\s",
 }
+
+
+def ps7_violations(text):
+    code = strip_strings(strip_comments(text))
+    return [name for name, pattern in PS7_ONLY.items() if re.search(pattern, code, re.M)]
+
+
+TERNARY_POSITIVE = [
+    "$x = $flag ? 'a' : 'b'",
+    "$y = ($n -gt 0) ? $n : 0",
+    "$z = $list[0] ? 1 : 2",
+]
+TERNARY_NEGATIVE = [
+    "$items | ? { $_.Name }",
+    "$m = 'Is it ready? yes : no'",
+    'Write-Host "Ready? Go : now"',
+    "$s = $script:value",
+    "# $a ? 1 : 2",
+    "$t = $a ?? $b",
+]
+
+
+@pytest.mark.parametrize("sample", TERNARY_POSITIVE)
+def test_ternary_rule_flags_ternary(sample):
+    assert "ternary" in ps7_violations(sample), sample
+
+
+@pytest.mark.parametrize("sample", TERNARY_NEGATIVE)
+def test_ternary_rule_allows_non_ternary(sample):
+    assert "ternary" not in ps7_violations(sample), sample
 
 
 @pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
 def test_powershell_51_syntax_only(path):
-    code = strip_comments(read(path))
-    found = [name for name, pattern in PS7_ONLY.items() if re.search(pattern, code, re.M)]
+    found = ps7_violations(read(path))
     assert not found, f"{path.name}: PowerShell 6+/7 syntax {found}"
 
 
@@ -218,13 +282,35 @@ FORBIDDEN = {
     ".Delete()": r"(?i)\.Delete\s*\(",
     "delete alias": r"(?im)(?:^|[;|{(])\s*(?:rm|del|ri|erase|rd|rmdir)\s",
     "shutdown /f": r"(?i)['\"\s]/f['\"\s]",
+    # Process aliases (Stop-Process / Get-Process by name), as whole words.
+    "kill alias": r"(?i)\bkill\b",
+    "spps alias": r"(?i)\bspps\b",
+    "gps alias": r"(?i)\bgps\b",
+    "ps alias": r"(?i)\bps\b",
 }
+
+
+def forbidden_hits(text):
+    return [name for name, pattern in FORBIDDEN.items() if re.search(pattern, text)]
+
+
+ALIAS_POSITIVE = ["kill 1234", "spps -Id 5", "gps | Select-Object -First 1", "ps", "Get-Thing | ps -Id 3", "KILL -Id 4"]
+ALIAS_NEGATIVE = ["Seat.ps1", "$PSScriptRoot", "Get-SeatProcess -Id 5", "skills", "Invoke-Pester -Path .\\Seat.Tests.ps1", "steps"]
+
+
+@pytest.mark.parametrize("sample", ALIAS_POSITIVE)
+def test_alias_rule_flags_process_aliases(sample):
+    assert any(name.endswith("alias") for name in forbidden_hits(sample)), sample
+
+
+@pytest.mark.parametrize("sample", ALIAS_NEGATIVE)
+def test_alias_rule_allows_other_words(sample):
+    assert forbidden_hits(sample) == [], sample
 
 
 @pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
 def test_no_forbidden_operations(path):
-    text = read(path)
-    found = [name for name, pattern in FORBIDDEN.items() if re.search(pattern, text)]
+    found = forbidden_hits(read(path))
     assert not found, f"{path.name}: forbidden {found}"
 
 
@@ -251,7 +337,7 @@ def test_remove_item_always_literal_and_never_recursive(path):
 def test_remove_item_only_in_state_dir_function():
     for path in (INSTALLER, PESTER):
         assert not re.search(r"(?i)\bRemove-Item\b", read(path)), f"{path.name} must not delete anything"
-    text = read(SEAT)
+    text = code_of(SEAT)
     bodies = function_bodies(text)
     hits = [m.start() for m in re.finditer(r"(?i)\bRemove-Item\b", text)]
     assert len(hits) == 1, "exactly one Remove-Item, inside Remove-StateFile"
@@ -266,7 +352,7 @@ def test_remove_item_only_in_state_dir_function():
 
 
 def test_process_lookup_is_by_recorded_pid_only():
-    text = read(SEAT)
+    text = code_of(SEAT)
     bodies = function_bodies(text)
     hits = [m.start() for m in re.finditer(r"(?i)\bGet-Process\b", text)]
     assert len(hits) == 1
@@ -280,9 +366,9 @@ def test_process_lookup_is_by_recorded_pid_only():
 
 
 def test_graceful_close_only_after_identity_reread():
-    text = read(SEAT)
+    text = code_of(SEAT)
     bodies = function_bodies(text)
-    closes = [m.start() for m in re.finditer(r"CloseMainWindow\(\)", text)]
+    closes = close_window_calls(text)
     assert len(closes) == 1
     assert enclosing_function(bodies, closes[0]) == "Request-StudioClose"
     callers = {enclosing_function(bodies, m.start())
@@ -296,10 +382,11 @@ def test_graceful_close_only_after_identity_reread():
     collect = body.index("Invoke-SeatCollectCore")
     power = body.index("Invoke-PowerCommand")
     assert confirm < first < second < close < collect < power
+    assert close_window_calls(read(INSTALLER)) == []
 
 
 def test_power_command_is_only_run_from_power_off():
-    text = read(SEAT)
+    text = code_of(SEAT)
     bodies = function_bodies(text)
     callers = {enclosing_function(bodies, m.start())
                for m in re.finditer(r"\bInvoke-PowerCommand\b", text)} - {"Invoke-PowerCommand"}
@@ -317,7 +404,7 @@ def test_kid_friendly_messages_verbatim_and_winforms():
 
 
 def test_shortcut_installer_refuses_system_before_writing():
-    text = read(INSTALLER)
+    text = code_of(INSTALLER)
     match = re.search(r"if\s*\(\s*\$\w+\.User\.Value\s+-eq\s+'S-1-5-18'\s*\)\s*\{\s*throw\b", text)
     assert match, "installer must throw for S-1-5-18"
     assert match.start() < text.index("CreateShortcut")
@@ -333,7 +420,7 @@ def test_shortcut_installer_targets_and_names():
 
 
 def test_studio_launch_form_is_one_named_function():
-    text = read(SEAT)
+    text = code_of(SEAT)
     bodies = function_bodies(text)
     assert "Get-StudioLaunchArguments" in bodies
     uses = {enclosing_function(bodies, m.start())
@@ -358,3 +445,86 @@ def test_doc_covers_verification_and_acceptance_rows():
         assert needle in text, needle
     for row in range(12, 16):
         assert re.search(rf"(?m)^\| {row} \|", text), f"acceptance row {row}"
+
+
+# --------------------------------------------------------------------------
+# Self-tests for the comment-stripped positional helpers.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sample", ["$p.CloseMainWindow()", "$p.CloseMainWindow( )", "$p.CloseMainWindow\t(\t)",
+                                    "[void]$p.CloseMainWindow.Invoke()"])
+def test_close_rule_counts_every_call_form(sample):
+    assert len(close_window_calls(sample)) == 1, sample
+
+
+@pytest.mark.parametrize("sample", ["# $p.CloseMainWindow()", "<# CloseMainWindow() #>", "$p.CloseMainWindowAsync()"])
+def test_close_rule_ignores_comments_and_other_names(sample):
+    assert close_window_calls(sample) == [], sample
+
+
+ORDER_SAMPLE = """function Invoke-Sample {
+    # Request-StudioClose is never called before the re-read (comment only)
+    Get-SeatInventory
+    Request-StudioClose
+}
+# function Fake-Function {
+"""
+
+
+def test_positional_checks_use_comment_free_text():
+    raw_body = function_bodies(ORDER_SAMPLE)["Invoke-Sample"][2]
+    assert raw_body.index("Request-StudioClose") < raw_body.index("Get-SeatInventory")  # raw text misleads
+    body = function_bodies(strip_comments(ORDER_SAMPLE))["Invoke-Sample"][2]
+    assert body.index("Get-SeatInventory") < body.index("Request-StudioClose")
+    assert "Fake-Function" not in function_bodies(strip_comments(ORDER_SAMPLE))
+
+
+# --------------------------------------------------------------------------
+# Review fixes: unverifiable records, dangling links, dry run.
+# --------------------------------------------------------------------------
+
+def test_power_off_continues_only_on_a_provably_reused_pid():
+    text = code_of(SEAT)
+    body = function_bodies(text)["Invoke-SeatPowerOff"][2]
+    # Allow-list, not block-list: anything that is not "reused" aborts.
+    assert len(re.findall(r"unknown_reason\s+-cne\s+'reused'", body)) == 2
+    assert not re.search(r"unknown_reason\s+-c?eq\s+'unverifiable'", text)
+    abort = re.search(r"if \(\$outcome -eq 'unverifiable'\) \{[^}]*'NeedsHelp'[^}]*return 'unverifiable'\s*\}", body)
+    assert abort, "unverifiable must show NeedsHelp and return"
+    assert abort.start() < body.index("Invoke-PowerCommand")
+
+
+def test_assessment_marks_reused_only_from_values_it_read():
+    body = function_bodies(code_of(SEAT))["Get-SessionAssessment"][2]
+    assert len(re.findall(r"'reused'", body)) == 1
+    assert re.search(r"\(\$nameKnown -and \$observedName -ne 'RobloxStudioBeta'\) -or "
+                     r"\(\$startKnown -and \$observedStart -ne \$recordedStart\)\)\s*\{\s*\$mismatch = 'reused'", body)
+    # A PID that cannot be looked up (above Int32) is unverifiable, never "finished".
+    assert re.search(r"\$recordedPid -gt \[int\]::MaxValue\)\s*\{\s*return \[PSCustomObject\]@\{ status = 'unknown'; reason = 'unverifiable' \}", body)
+    assert body.index("[int]::MaxValue") < body.index("'pid-gone'")
+
+
+LINK_CHECKERS = ["Test-ReparseFree", "Test-SeatStateSafe", "Initialize-SeatStateDir", "Get-SeatInventory", "Move-StateFile"]
+
+
+@pytest.mark.parametrize("name", LINK_CHECKERS)
+def test_link_checks_do_not_follow_links(name):
+    body = function_bodies(code_of(SEAT))[name][2]
+    assert not re.search(r"(?i)\bTest-Path\b(?!Under)", body), f"{name} must not use Test-Path (it follows links)"
+    assert "Get-ItemAttributesNoFollow" in body
+
+
+def test_no_follow_helper_reads_attributes_of_the_item_itself():
+    body = function_bodies(code_of(SEAT))["Get-ItemAttributesNoFollow"][2]
+    assert "[IO.File]::GetAttributes($Path)" in body
+    assert not re.search(r"(?i)\bTest-Path\b(?!Under)|\bGet-Item\b(?!Attributes)", body)
+    installer = function_bodies(code_of(INSTALLER))["Assert-ShortcutDestination"][2]
+    assert not re.search(r"(?i)\bTest-Path\b(?!Under)", installer) and "Get-ItemAttributesNoFollow" in installer
+
+
+def test_power_off_dry_run_never_reaches_the_power_command():
+    body = function_bodies(code_of(SEAT))["Invoke-SeatPowerOff"][2]
+    dry = body.index("if ($DryRun) { return 'dry-run' }")
+    assert body.index("Get-PowerCommand") < dry < body.index("Invoke-PowerCommand")
+    assert "'-TestDecision is allowed only with -DryRun.'" in body
+    assert body.index("'-TestDecision is allowed only with -DryRun.'") < body.index("Show-SeatConfirm")

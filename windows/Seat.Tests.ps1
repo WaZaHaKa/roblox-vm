@@ -204,6 +204,27 @@ Describe 'Test-OwnedSession' {
         Test-OwnedSession -Record $record -Process (New-FakeStudio) -CurrentBootTicks ($boot + [TimeSpan]::FromHours(4).Ticks) | Should -Be 'owned'
     }
 
+    It 'separates a provably reused PID from an unverifiable identity' {
+        (Get-SessionAssessment -Record $script:Record -Process (New-FakeStudio -StartUtc $script:TestStart.AddTicks(1))).reason | Should -Be 'reused'
+        (Get-SessionAssessment -Record $script:Record -Process (New-FakeStudio -Name 'notepad')).reason | Should -Be 'reused'
+        $hidden = [PSCustomObject]@{ Id = 4242; ProcessName = 'RobloxStudioBeta'; HasExited = $false }
+        $hidden | Add-Member -MemberType ScriptProperty -Name StartTime -Value { throw 'Access is denied.' }
+        $assessment = Get-SessionAssessment -Record $script:Record -Process $hidden
+        $assessment.status | Should -Be 'unknown'
+        $assessment.reason | Should -Be 'unverifiable'
+        $exitUnknown = [PSCustomObject]@{ Id = 4242; ProcessName = 'RobloxStudioBeta'; StartTime = $script:TestStart }
+        $exitUnknown | Add-Member -MemberType ScriptProperty -Name HasExited -Value { throw 'Access is denied.' }
+        (Get-SessionAssessment -Record $script:Record -Process $exitUnknown).reason | Should -Be 'unverifiable'
+        (Get-SessionAssessment -Record ([PSCustomObject]@{ pid = 'abc'; start_ticks = 1 }) -Process $null).reason | Should -Be 'unverifiable'
+        (Get-SessionAssessment -Record $script:Record -Process $null).reason | Should -Be 'pid-gone'
+    }
+
+    It 'treats a recorded PID above Int32 as unverifiable, never finished' {
+        $record = [PSCustomObject]@{ pid = 3000000000; start_ticks = $script:TestStart.Ticks }
+        Test-OwnedSession -Record $record -Process $null | Should -Be 'unknown'
+        (Get-SessionAssessment -Record $record -Process $null).reason | Should -Be 'unverifiable'
+    }
+
     It 'recognises a record written by New-SessionRecord after a JSON round trip' {
         $written = New-SessionRecord -Process (New-FakeStudio) -PlacePath 'C:\Learner\Lesson.rbxl'
         $read = $written | ConvertTo-Json | ConvertFrom-Json
@@ -330,6 +351,33 @@ Describe 'State directory guards' {
         { Initialize-SeatStateDir } | Should -Throw
         (Get-SeatInventory).status | Should -Be 'unknown'
         Test-Path -LiteralPath (Join-Path $target 'session.json') | Should -BeTrue
+    }
+
+    It 'treats a dangling link at session.json.new as a link and refuses to write through it' {
+        $paths = Get-SeatPaths
+        $target = New-TestDirectory (Join-Path $env:LOCALAPPDATA 'link-target')
+        if (-not (New-TestJunction -Path ($paths.RecordPath + '.new') -Target $target)) {
+            Set-ItResult -Skipped -Because 'this filesystem cannot create directory junctions'
+            return
+        }
+        Move-Item -LiteralPath $target -Destination (Join-Path $env:LOCALAPPDATA 'moved-away')
+        $null -ne (Get-ItemAttributesNoFollow -Path ($paths.RecordPath + '.new')) | Should -BeTrue
+        Test-ReparseFree -Root $paths.StateDir -Path ($paths.RecordPath + '.new') | Should -BeFalse
+        { Write-StateJson -Path $paths.RecordPath -Value @{ a = 1 } } | Should -Throw
+        Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'link-target') | Should -BeFalse
+    }
+
+    It 'reports a dangling link at session.json as unverifiable, not as no session' {
+        $paths = Get-SeatPaths
+        $target = New-TestDirectory (Join-Path $env:LOCALAPPDATA 'record-target')
+        if (-not (New-TestJunction -Path $paths.RecordPath -Target $target)) {
+            Set-ItResult -Skipped -Because 'this filesystem cannot create directory junctions'
+            return
+        }
+        Move-Item -LiteralPath $target -Destination (Join-Path $env:LOCALAPPDATA 'record-moved')
+        $inventory = Get-SeatInventory
+        $inventory.status | Should -Be 'unknown'
+        $inventory.unknown_reason | Should -Be 'unverifiable'
     }
 
     It 'prunes receipts to the 50 newest and ignores other names' {
@@ -486,5 +534,103 @@ Describe 'Invoke-SeatPowerOff' {
         $receipt = Join-Path (Get-SeatPaths).ReceiptsDir 'session-20261130T100000Z-4242.json'
         (Read-StateJson -Path $receipt).stop_requested | Should -BeTrue
         Test-Path -LiteralPath (Get-SeatPaths).RecordPath | Should -BeFalse
+    }
+
+    It 'continues past a provably reused PID' {
+        Write-TestRecord -StartTicks ($script:TestStart.Ticks - 1)
+        Mock Get-SeatProcess {
+            [PSCustomObject]@{ Id = 4242; ProcessName = 'RobloxStudioBeta'; StartTime = [datetime]::new(2026, 11, 30, 10, 0, 0, [DateTimeKind]::Utc); HasExited = $false }
+        }
+        Invoke-SeatPowerOff | Should -Be 'powering-off'
+        Should -Invoke Invoke-PowerCommand -Times 1 -Exactly
+    }
+
+    It 'stops with a help message when the record cannot be read' {
+        Set-Content -LiteralPath (Get-SeatPaths).RecordPath -Value 'not json {'
+        Invoke-SeatPowerOff | Should -Be 'unverifiable'
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+        Should -Invoke Show-SeatMessage -Times 1 -Exactly -ParameterFilter { $Text -ceq (Get-SeatMessage -Name 'NeedsHelp') }
+    }
+
+    It 'stops when the recorded PID is out of range' {
+        Write-StateJson -Path (Get-SeatPaths).RecordPath -Value ([ordered]@{
+                schema_version = 1; pid = 3000000000; start_ticks = $script:TestStart.Ticks
+                process_name = 'RobloxStudioBeta'; place_path = 'C:\Learner\Lesson.rbxl'; started_utc = '2026-11-30T10:00:00Z'; boot_ticks = $null
+            })
+        Invoke-SeatPowerOff | Should -Be 'unverifiable'
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+    }
+
+    It 'stops when the process identity cannot be read' {
+        Write-TestRecord
+        Mock Get-SeatProcess {
+            $hidden = [PSCustomObject]@{ Id = 4242; ProcessName = 'RobloxStudioBeta'; HasExited = $false }
+            $hidden | Add-Member -MemberType ScriptProperty -Name StartTime -Value { throw 'Access is denied.' }
+            $hidden
+        }
+        Mock Request-StudioClose { $true }
+        Invoke-SeatPowerOff | Should -Be 'unverifiable'
+        Should -Invoke Request-StudioClose -Times 0 -Exactly
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+    }
+
+    It 'stops when session.json is a link, even a dangling one' {
+        $paths = Get-SeatPaths
+        $target = New-TestDirectory (Join-Path $env:LOCALAPPDATA 'record-target')
+        if (-not (New-TestJunction -Path $paths.RecordPath -Target $target)) {
+            Set-ItResult -Skipped -Because 'this filesystem cannot create directory junctions'
+            return
+        }
+        Invoke-SeatPowerOff | Should -Be 'unverifiable'
+        Move-Item -LiteralPath $target -Destination (Join-Path $env:LOCALAPPDATA 'record-moved')
+        Invoke-SeatPowerOff | Should -Be 'unverifiable'
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+    }
+}
+
+Describe 'Invoke-SeatPowerOff -DryRun' {
+    BeforeEach {
+        Use-TestSeatHome
+        Write-TestConfig
+        Mock Get-CurrentBootTicks { $null }
+        Mock Show-SeatMessage { }
+        Mock Invoke-PowerCommand { $true }
+        Mock Show-SeatConfirm { $true }
+    }
+
+    It 'rejects -TestDecision without -DryRun, and anything but Yes or No' {
+        { Invoke-SeatPowerOff -TestDecision 'Yes' } | Should -Throw
+        { Invoke-SeatPowerOff -DryRun -TestDecision 'Maybe' } | Should -Throw
+        Should -Invoke Show-SeatConfirm -Times 0 -Exactly
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+    }
+
+    It 'answers No without showing the dialog' {
+        Invoke-SeatPowerOff -DryRun -TestDecision 'No' | Should -Be 'cancelled'
+        Should -Invoke Show-SeatConfirm -Times 0 -Exactly
+    }
+
+    It 'runs every step except the power command' {
+        Invoke-SeatPowerOff -DryRun -TestDecision 'Yes' | Should -Be 'dry-run'
+        Should -Invoke Show-SeatConfirm -Times 0 -Exactly
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+    }
+
+    It 'still refuses over an open Studio' {
+        Write-TestRecord
+        Mock Get-SeatProcess {
+            [PSCustomObject]@{ Id = 4242; ProcessName = 'RobloxStudioBeta'; StartTime = [datetime]::new(2026, 11, 30, 10, 0, 0, [DateTimeKind]::Utc); HasExited = $false }
+        }
+        Mock Request-StudioClose { $false }
+        Invoke-SeatPowerOff -DryRun -TestDecision 'Yes' | Should -Be 'still-open'
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
+    }
+
+    It 'labels the dialog as a test when it asks' {
+        Mock Show-SeatConfirm { $false } -ParameterFilter {
+            $Text.StartsWith('TEST ONLY - this computer will stay on.') -and $Text.Contains('Turn off this computer? Save your Roblox work first')
+        }
+        Invoke-SeatPowerOff -DryRun | Should -Be 'cancelled'
+        Should -Invoke Invoke-PowerCommand -Times 0 -Exactly
     }
 }

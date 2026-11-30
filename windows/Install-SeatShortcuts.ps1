@@ -49,9 +49,10 @@ function Test-SameShortcutPath {
 
 function Assert-ShortcutDestination {
     param([object]$Shell, [string]$ShortcutPath, [string]$Target, [string]$Arguments, [string]$WorkingDirectory)
-    if (-not (Test-Path -LiteralPath $ShortcutPath)) { return }
-    $existing = Get-Item -LiteralPath $ShortcutPath -Force
-    if ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    # Inspect the item itself without following a link, so a dangling link is refused too.
+    $attributes = Get-ItemAttributesNoFollow -Path $ShortcutPath
+    if ($null -eq $attributes) { return }
+    if (($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "The shortcut destination is a directory or link and will not be replaced: $ShortcutPath"
     }
     $existingShortcut = $null
@@ -87,7 +88,7 @@ function Install-VerifiedShortcut {
     $previousBytes = $null
     $saveAttempted = $false
     try {
-        if (Test-Path -LiteralPath $ShortcutPath) { $previousBytes = [IO.File]::ReadAllBytes($ShortcutPath) }
+        if ($null -ne (Get-ItemAttributesNoFollow -Path $ShortcutPath)) { $previousBytes = [IO.File]::ReadAllBytes($ShortcutPath) }
         $shortcut = $Shell.CreateShortcut($ShortcutPath)
         $shortcut.TargetPath = $Target
         $shortcut.Arguments = $Arguments
