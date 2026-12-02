@@ -396,13 +396,34 @@ def test_install_shortcut_uses_xdg_data_home_and_desktop_tools_only_if_present(t
 
 # ---- CLI --------------------------------------------------------------------
 
-def test_main_error_exits_2(tmp_path, capsys):
+ROOT_REFUSAL = "Run as the desktop user, without sudo."
+
+
+@pytest.fixture
+def desktop_user(monkeypatch):
+    """Run main() as an ordinary desktop user even when the test runner is root.
+
+    Only geteuid is faked: ownership checks still compare against the real
+    getuid, which matches the files the test itself creates.
+    """
+    monkeypatch.setattr(seat.os, "geteuid", lambda: 1000)
+
+
+def test_main_refuses_root(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(seat.os, "geteuid", lambda: 0)
+    rc = seat.main(["audit", "--state-dir", str(tmp_path / "s")])
+    assert rc == 2 and json.loads(capsys.readouterr().out)["error"] == ROOT_REFUSAL
+    assert not (tmp_path / "s").exists()
+
+
+def test_main_error_exits_2(tmp_path, capsys, desktop_user):
     rc = seat.main(["open", "--profile", str(tmp_path / "missing.json"), "--state-dir", str(tmp_path / "s")])
     assert rc == 2
-    assert "error" in json.loads(capsys.readouterr().out)
+    err = json.loads(capsys.readouterr().out)["error"]
+    assert err != ROOT_REFUSAL
 
 
-def test_main_audit_none(tmp_path, capsys):
+def test_main_audit_none(tmp_path, capsys, desktop_user):
     rc = seat.main(["audit", "--state-dir", str(tmp_path / "s")])
     assert rc == 0 and json.loads(capsys.readouterr().out)["status"] == "none"
 
@@ -537,11 +558,12 @@ def test_other_process_cannot_record_or_exec(tmp_path, monkeypatch):
 @pytest.mark.parametrize("bad", [[], "x", {"unit": 5}, {"unit": PREFIX + "a" * 32 + ".service", "uid": os.getuid(),
                                                          "argv": "nope", "description": "d", "boot_id": "b",
                                                          "invocation_id": ""}])
-def test_malformed_record_is_clean_error(tmp_path, bad, capsys):
+def test_malformed_record_is_clean_error(tmp_path, bad, capsys, desktop_user):
     state = tmp_path / "state"
     seat.private_write(state / "viewer.json", bad)
     rc = seat.main(["audit", "--state-dir", str(state)])
-    assert rc == 2 and "error" in json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2 and "error" in out and out["error"] != ROOT_REFUSAL
 
 
 @pytest.mark.parametrize("ch", ["\n", "\r", "\t", "\x00"])
