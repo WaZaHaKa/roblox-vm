@@ -35,6 +35,10 @@ class HostInventory:
     mem_total_mib: int
     disk_free_gib: float         # at the planned image directory
     gpu_renderer: Optional[str] = None   # informational only; never a pass signal
+    # Optional fields used by `recommend` (defaults keep old inventories valid).
+    physical_cores: Optional[int] = None      # unique (physical id, core id) pairs; null if unknown
+    mem_available_mib: Optional[int] = None   # MemAvailable; null if unknown
+    other_vms_mib: int = 0                    # RAM held by OTHER running VMs (never auto-detected)
 
     @classmethod
     def from_dict(cls, d: dict) -> "HostInventory":
@@ -51,6 +55,13 @@ class HostInventory:
                 raise ValueError("arch must be a non-empty string")
             if d.get("gpu_renderer") is not None and type(d["gpu_renderer"]) is not str:
                 raise ValueError("gpu_renderer must be null or a string")
+            for key, minimum in (("physical_cores", 1), ("mem_available_mib", 0)):
+                if d.get(key) is not None and (type(d[key]) is not int or d[key] < minimum):
+                    raise ValueError(f"{key} must be null or a JSON integer >= {minimum}")
+            if "other_vms_mib" in d and (type(d["other_vms_mib"]) is not int or d["other_vms_mib"] < 0):
+                raise ValueError("other_vms_mib must be a JSON integer >= 0")
+            if d.get("physical_cores") is not None and d["physical_cores"] > d["logical_cpus"]:
+                raise ValueError("physical_cores must not exceed logical_cpus")
             disk_free = float(d["disk_free_gib"])
             if not math.isfinite(disk_free) or disk_free < 0:
                 raise ValueError("disk_free_gib must be a finite non-negative JSON number")
@@ -62,6 +73,9 @@ class HostInventory:
                 mem_total_mib=d["mem_total_mib"],
                 disk_free_gib=disk_free,
                 gpu_renderer=d.get("gpu_renderer"),
+                physical_cores=d.get("physical_cores"),
+                mem_available_mib=d.get("mem_available_mib"),
+                other_vms_mib=d.get("other_vms_mib", 0),
             )
         except (KeyError, TypeError, ValueError, OverflowError) as e:
             raise ValueError(f"invalid inventory: {e}") from None
@@ -76,6 +90,27 @@ class Profile:
     vcpus: int = 0
     disk_gib: int = 0
     experiment: bool = False
+    host_reserve_mib: int = HOST_RESERVE_MIB
+
+
+# Global seat tiers: one table shared by every seat and every tool. The `floor_gib`
+# column (guest + reserve + QEMU overhead) is the launcher's own accounting. The
+# doctor's hard floor below deliberately stays guest + host_reserve_mib and does NOT
+# add the 2 GiB QEMU overhead, so `local` behaves exactly as before.
+TIERS = [
+    {"name": "low",    "guest_ram_gib": 6,  "vcpus": 2, "host_reserve_gib": 4, "qemu_overhead_gib": 2, "floor_gib": 12, "recommended_gib": 12, "cpus_needed": 4,  "disk_gib": 80, "experiment": True},
+    {"name": "medium", "guest_ram_gib": 8,  "vcpus": 4, "host_reserve_gib": 4, "qemu_overhead_gib": 2, "floor_gib": 14, "recommended_gib": 16, "cpus_needed": 6,  "disk_gib": 80, "experiment": False},
+    {"name": "high",   "guest_ram_gib": 12, "vcpus": 6, "host_reserve_gib": 6, "qemu_overhead_gib": 2, "floor_gib": 20, "recommended_gib": 24, "cpus_needed": 8,  "disk_gib": 80, "experiment": False},
+    {"name": "ultra",  "guest_ram_gib": 16, "vcpus": 8, "host_reserve_gib": 6, "qemu_overhead_gib": 2, "floor_gib": 24, "recommended_gib": 32, "cpus_needed": 10, "disk_gib": 80, "experiment": False},
+]
+TIER_NAMES = [t["name"] for t in TIERS]
+AUTO = "auto"
+
+
+def _tier_profile(t: dict) -> "Profile":
+    return Profile(t["name"], "kvm", t["guest_ram_gib"] * 1024, t["recommended_gib"] * 1024,
+                   t["vcpus"], t["disk_gib"], experiment=t["experiment"],
+                   host_reserve_mib=t["host_reserve_gib"] * 1024)
 
 
 PROFILES = {
@@ -86,6 +121,137 @@ PROFILES = {
     # 4 GB guest is an experiment, never a promised configuration.
     "local-4g": Profile("local-4g", "kvm", 4096, 8192, 4, 80, experiment=True),
 }
+PROFILES.update({t["name"]: _tier_profile(t) for t in TIERS})
+
+
+def tiers_json() -> str:
+    return json.dumps({"schema": 1, "tiers": TIERS}, indent=2, sort_keys=False) + "\n"
+
+
+# ---- intelligent recommendation (pure, deterministic) ----
+
+def _first_failure(t: dict, effective: float, logical: int, physical) -> Optional[str]:
+    if effective < max(t["floor_gib"], t["recommended_gib"] * MEM_SLACK):
+        return "ram"
+    if logical < t["vcpus"] + HOST_CPU_RESERVE:
+        return "cpu"
+    if physical is not None and t["vcpus"] > physical:
+        return "cores"
+    return None
+
+
+def facts_from_dict(d: dict) -> dict:
+    """Strictly validate a recommend facts object (the --facts file)."""
+    def num(key, nullable, minimum=0.0):
+        v = d.get(key)
+        if v is None and nullable:
+            return None
+        if type(v) not in (int, float) or not math.isfinite(v) or v < minimum:
+            raise ValueError(f"{key} must be a finite JSON number >= {minimum:g}"
+                             + (" or null" if nullable else ""))
+        return float(v)
+
+    def integer(key, nullable, minimum):
+        v = d.get(key)
+        if v is None and nullable:
+            return None
+        if type(v) is not int or v < minimum:
+            raise ValueError(f"{key} must be a JSON integer >= {minimum}" + (" or null" if nullable else ""))
+        return v
+
+    try:
+        if not isinstance(d, dict):
+            raise ValueError("facts must be a JSON object")
+        facts = {
+            "total_gib": num("total_gib", False),
+            "available_gib": num("available_gib", True),
+            "logical_cpus": integer("logical_cpus", False, 1),
+            "physical_cores": integer("physical_cores", True, 1),
+            "other_vms_gib": num("other_vms_gib", False) if "other_vms_gib" in d else 0.0,
+            "disk_free_gib": num("disk_free_gib", True),
+        }
+        if facts["physical_cores"] is not None and facts["physical_cores"] > facts["logical_cpus"]:
+            raise ValueError("physical_cores must not exceed logical_cpus")
+        return facts
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError(f"invalid facts: {e}") from None
+
+
+def facts_from_inventory(inv: HostInventory) -> dict:
+    return {
+        "total_gib": inv.mem_total_mib / 1024,
+        "available_gib": None if inv.mem_available_mib is None else inv.mem_available_mib / 1024,
+        "logical_cpus": inv.logical_cpus,
+        "physical_cores": inv.physical_cores,
+        "other_vms_gib": inv.other_vms_mib / 1024,
+        "disk_free_gib": inv.disk_free_gib,
+    }
+
+
+def recommend(facts: dict, tier: Optional[str] = None) -> dict:
+    """Pick the highest tier this host fits. Pure; never inspects the system.
+
+    With `tier` set (manual choice) the fit is computed for that tier only.
+    """
+    total = facts["total_gib"]
+    avail = facts.get("available_gib")
+    logical = facts["logical_cpus"]
+    physical = facts.get("physical_cores")
+    other = facts.get("other_vms_gib") or 0.0
+    disk_free = facts.get("disk_free_gib")
+    effective = total - other
+    by_name = {t["name"]: t for t in TIERS}
+
+    def fits(t):
+        return _first_failure(t, effective, logical, physical) is None
+
+    def tight(t):
+        return effective >= t["floor_gib"] and logical >= t["vcpus"] + HOST_CPU_RESERVE
+
+    reasons = []
+    held = f" ({other:.1f} GiB held by other VMs)" if other else ""
+    reasons.append(f"RAM {total:.1f} GiB{held} -> {effective:.1f} GiB usable")
+    if other == 0:
+        reasons.append("other running VMs were not inspected (0 GiB assumed); give --inventory/--facts to account for them")
+    reasons.append(f"{logical} logical CPUs"
+                   + (f", {physical} physical cores" if physical is not None else ", physical cores unknown"))
+    for t in TIERS:
+        why = _first_failure(t, effective, logical, physical)
+        verdict = "fits" if why is None else ("tight" if tight(t) else "won't fit")
+        reasons.append(f"{t['name']}: {verdict}" + ("" if why is None else f" (limited by {why})"))
+
+    if tier is not None:
+        chosen = by_name[tier]
+        source = "user"
+        fit = "fits" if fits(chosen) else ("tight" if tight(chosen) else "wont-fit")
+        limited = _first_failure(chosen, effective, logical, physical) or "none"
+        reasons.append(f"tier {tier} chosen by the user: {fit}")
+    else:
+        source = "auto"
+        chosen = next((t for t in reversed(TIERS) if fits(t)), None)
+        fit = "fits"
+        if chosen is None:
+            chosen = next((t for t in reversed(TIERS) if tight(t)), None)
+            fit = "tight" if chosen else "wont-fit"
+        if chosen is None:
+            limited = _first_failure(TIERS[0], effective, logical, physical) or "none"
+            reasons.append("no tier fits this host")
+        else:
+            idx = TIERS.index(chosen)
+            limited = "none" if idx == len(TIERS) - 1 else (
+                _first_failure(TIERS[idx + 1], effective, logical, physical) or "none")
+            reasons.append(f"chose {chosen['name']} ({fit})")
+
+    busy = False
+    if chosen is not None and avail is not None and avail < chosen["floor_gib"]:
+        busy = True
+        reasons.append(f"only {avail:.1f} GiB available now (< {chosen['floor_gib']} GiB); close apps before starting")
+    disk_need = (chosen or TIERS[0])["disk_gib"] + DISK_RESERVE_GIB
+    disk_short = disk_free is not None and disk_free < disk_need
+    if disk_short:
+        reasons.append(f"disk {disk_free:.0f} GiB free < {disk_need} GiB needed")
+    return {"tier": chosen["name"] if chosen else None, "fit": fit, "source": source,
+            "limited_by": limited, "busy": busy, "disk_short": disk_short, "reasons": reasons}
 
 
 @dataclass
@@ -119,13 +285,27 @@ def evaluate(inv: HostInventory, prof: Profile) -> Report:
         add("kvm-device", PASS if inv.kvm_accessible else FAIL,
             "/dev/kvm usable" if inv.kvm_accessible else "/dev/kvm missing or not accessible to this user")
 
-        need = prof.guest_ram_mib + HOST_RESERVE_MIB
-        if inv.mem_total_mib < need:
-            s, d = FAIL, f"{inv.mem_total_mib} MiB < {need} MiB (guest {prof.guest_ram_mib} + host reserve)"
-        elif inv.mem_total_mib < prof.host_ram_target_mib * MEM_SLACK:
-            s, d = WARN, f"{inv.mem_total_mib} MiB below {prof.host_ram_target_mib} MiB host target"
+        tier = next((t for t in TIERS if t["name"] == prof.name), None)
+        if tier is not None:
+            # Same rule as `recommend`: usable RAM after other running VMs.
+            eff = (inv.mem_total_mib - inv.other_vms_mib) / 1024
+            floor = tier["floor_gib"]
+            want = max(floor, tier["recommended_gib"] * MEM_SLACK)
+            held = f" ({inv.other_vms_mib / 1024:.1f} GiB held by other VMs)" if inv.other_vms_mib else ""
+            if eff < floor:
+                s, d = FAIL, f"{eff:.1f} GiB usable{held} < {floor} GiB floor"
+            elif eff < want:
+                s, d = WARN, f"{eff:.1f} GiB usable{held} < {want:.1f} GiB needed to fit {prof.name}"
+            else:
+                s, d = PASS, f"{eff:.1f} GiB usable{held} for the {prof.name} tier (needs {want:.1f} GiB)"
         else:
-            s, d = PASS, f"{inv.mem_total_mib} MiB for a {prof.guest_ram_mib} MiB guest"
+            need = prof.guest_ram_mib + prof.host_reserve_mib
+            if inv.mem_total_mib < need:
+                s, d = FAIL, f"{inv.mem_total_mib} MiB < {need} MiB (guest {prof.guest_ram_mib} + host reserve)"
+            elif inv.mem_total_mib < prof.host_ram_target_mib * MEM_SLACK:
+                s, d = WARN, f"{inv.mem_total_mib} MiB below {prof.host_ram_target_mib} MiB host target"
+            else:
+                s, d = PASS, f"{inv.mem_total_mib} MiB for a {prof.guest_ram_mib} MiB guest"
         add("memory", s, d)
         if prof.experiment:
             add("guest-size", WARN, f"{prof.guest_ram_mib} MiB guest is an experiment, not a promised configuration")
@@ -161,9 +341,19 @@ def collect(image_dir: str) -> HostInventory:
         if line.startswith("flags"):
             flags.update(line.split(":", 1)[1].split())
     mem = 0
+    avail = None
     for line in read("/proc/meminfo").splitlines():
         if line.startswith("MemTotal:"):
             mem = int(line.split()[1]) // 1024
+        elif line.startswith("MemAvailable:"):
+            avail = int(line.split()[1]) // 1024
+    pairs, phys = set(), None
+    for block in cpuinfo.split("\n\n"):
+        f = dict((k.strip(), v.strip()) for k, _, v in (l.partition(":") for l in block.splitlines()))
+        if "physical id" in f and "core id" in f:
+            pairs.add((f["physical id"], f["core id"]))
+    if pairs:
+        phys = len(pairs)
     try:
         st = os.statvfs(image_dir)
         free = st.f_bavail * st.f_frsize / 2**30
@@ -177,6 +367,9 @@ def collect(image_dir: str) -> HostInventory:
         mem_total_mib=mem,
         disk_free_gib=free,
         gpu_renderer=None,
+        physical_cores=phys,
+        mem_available_mib=avail,
+        other_vms_mib=0,   # other VMs are never inspected (no virsh); see recommend reasons
     )
 
 
@@ -206,11 +399,22 @@ def load_inventory(args) -> HostInventory:
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="roblox-vm")
+    p = argparse.ArgumentParser(
+        prog="roblox-vm",
+        description="Read-only preflight and dry-run planner. Without --profile, doctor picks "
+                    "the highest tier this host fits (auto). recommend exits 0 for any valid "
+                    "result; the fit field carries the verdict.")
     sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("tiers").add_argument("--json", action="store_true")
+    rp = sub.add_parser("recommend")
+    rp.add_argument("--inventory", help="JSON host inventory (skips live collection)")
+    rp.add_argument("--facts", help="JSON recommend facts (skips live collection)")
+    rp.add_argument("--tier", help="evaluate this tier instead of choosing one")
+    rp.add_argument("--image-dir", default=os.path.expanduser("~"))
+    rp.add_argument("--json", action="store_true")
     for name in ("doctor", "provision"):
         sp = sub.add_parser(name)
-        sp.add_argument("--profile", default="local")
+        sp.add_argument("--profile", default=AUTO)
         sp.add_argument("--inventory", help="JSON host inventory (skips live collection)")
         sp.add_argument("--image-dir", default=os.path.expanduser("~"))
         sp.add_argument("--json", action="store_true")
@@ -218,9 +422,42 @@ def main(argv=None) -> int:
             sp.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
 
-    prof = PROFILES.get(args.profile)
-    if prof is None:
-        print(f"error: unknown profile {args.profile!r}; choose from {', '.join(PROFILES)}", file=sys.stderr)
+    if args.cmd == "tiers":
+        if args.json:
+            sys.stdout.write(tiers_json())
+        else:
+            for t in TIERS:
+                print(f"{t['name']:<7} {t['guest_ram_gib']:>2} GiB guest, {t['vcpus']} vCPU, "
+                      f"host RAM floor {t['floor_gib']} GiB, recommended {t['recommended_gib']} GiB, "
+                      f"{t['cpus_needed']} logical CPUs" + (" (experiment)" if t["experiment"] else ""))
+        return 0
+    if args.cmd == "recommend":
+        if args.tier is not None and args.tier not in TIER_NAMES:
+            print(f"error: unknown tier {args.tier!r}; choose from {', '.join(TIER_NAMES)}", file=sys.stderr)
+            return 2
+        if args.inventory and args.facts:
+            print("error: use only one of --inventory and --facts", file=sys.stderr)
+            return 2
+        try:
+            if args.facts:
+                with open(args.facts, "r", encoding="utf-8") as f:
+                    facts = facts_from_dict(json.load(f))
+            else:
+                facts = facts_from_inventory(load_inventory(args))
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        result = recommend(facts, args.tier)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"tier {result['tier']}  fit {result['fit']}  limited_by {result['limited_by']}  "
+                  f"busy {result['busy']}  disk_short {result['disk_short']}")
+            for line in result["reasons"]:
+                print(f"  - {line}")
+        return 0   # any valid result; `fit` carries the verdict (exit 2 = usage/validation)
+    if args.profile != AUTO and args.profile not in PROFILES:
+        print(f"error: unknown profile {args.profile!r}; choose from {AUTO}, {', '.join(PROFILES)}", file=sys.stderr)
         return 2
     if args.cmd == "provision" and not args.dry_run:
         print("error: apply is not implemented; use --dry-run", file=sys.stderr)
@@ -231,11 +468,28 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
+    rec = None
+    if args.profile == AUTO:
+        rec = recommend(facts_from_inventory(inv))
+        # Nothing fits: evaluate the smallest tier so the FAIL rows say why.
+        prof = PROFILES[rec["tier"] or TIER_NAMES[0]]
+    else:
+        prof = PROFILES[args.profile]
     report = evaluate(inv, prof)
     if args.json:
-        print(json.dumps({"profile": prof.name, "ok": report.ok,
-                          "checks": [asdict(c) for c in report.checks]}, indent=2))
+        out = {"profile": prof.name}
+        if prof.name in TIER_NAMES:
+            out["tier"] = prof.name
+        out["ok"] = report.ok
+        out["checks"] = [asdict(c) for c in report.checks]
+        if rec is not None:
+            out["recommendation"] = rec
+        print(json.dumps(out, indent=2))
     else:
+        if rec is not None:
+            print(f"auto: {rec['tier'] or 'no tier fits'} ({rec['fit']}, limited by {rec['limited_by']})")
+            for line in rec["reasons"]:
+                print(f"  - {line}")
         for c in report.checks:
             print(f"{c.status:<10} {c.name:<22} {c.detail}")
         if args.cmd == "provision":
